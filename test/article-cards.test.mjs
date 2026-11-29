@@ -4,7 +4,7 @@ import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:http';
-import { classify, stripFeedFooter, collect, registry, exactPath, build, check, load, discover, httpClient } from '../tools/article-cards.mjs';
+import { classify, stripFeedFooter, describeNonJSON, collect, registry, exactPath, build, check, load, discover, httpClient } from '../tools/article-cards.mjs';
 import { DisclosureClassifier } from '../tools/article-classifier.mjs';
 import { parseRSSDate } from '../tools/article-rss.mjs';
 const repo = new URL('../', import.meta.url).pathname;
@@ -306,4 +306,18 @@ test('feed footer is stripped only for the exact trailing self-link shape', () =
     `<p>L'articolo <a href="${link}">A</a> ${'lungo '.repeat(120)}</p>`,
   ]) assert.equal(stripFeedFooter(body + footer, { link, origin }), body + footer, footer);
   assert.equal(stripFeedFooter(body + ok + '<p>Editorial after.</p>', { link, origin }), body + ok + '<p>Editorial after.</p>');
+});
+
+test('HTML served as 200 to a JSON request is named and retried once', async () => {
+  let calls = 0; let waits = 0;
+  const page = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>';
+  const client = httpClient({ fetcher: async () => { calls++; return new Response(page, { headers: { 'content-type': 'text/html; charset=UTF-8' } }); }, wait: async () => { waits++; } });
+  await assert.rejects(client('https://example.invalid', { json: true }), /Non-JSON response \(text\/html; charset=UTF-8, title "Just a moment\.\.\."\)/);
+  assert.equal(calls, 2); assert.equal(waits, 1);
+  calls = 0; assert.equal((await client('https://example.invalid')).text, page); assert.equal(calls, 1);
+  calls = 0; let first = true;
+  const recovering = httpClient({ fetcher: async () => { calls++; if (first) { first = false; return new Response(page); } return new Response('[]'); }, wait: async () => {} });
+  assert.equal((await recovering('https://example.invalid', { json: true })).text, '[]'); assert.equal(calls, 2);
+  assert.equal(describeNonJSON('<title>Errore\u0007 "503"</title>', new Headers()), 'Non-JSON response (unknown, title "Errore 503")');
+  assert.equal(describeNonJSON('<title><script>x</script></title>', new Headers()), 'Non-JSON response (unknown)');
 });

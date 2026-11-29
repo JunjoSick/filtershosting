@@ -7,9 +7,23 @@ import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
+// Piped output is otherwise discarded: keep failing TAP lines and the stderr
+// tail in the error so a flaky step is diagnosable from the job log.
+export function failureDetail(error) {
+  const out = String(error?.stdout || ''); const err = String(error?.stderr || '');
+  const failing = out.split('\n').filter(line => /^\s*not ok\b|^\s*(error|failureType|code):/.test(line)).slice(0, 20);
+  const tail = err.trim().split('\n').slice(-15);
+  return [...failing, ...tail].join('\n').slice(0, 4000);
+}
 export function runCommand(command, args, options) {
-  return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 120_000, maxBuffer: 8 * 1024 * 1024, ...options }).trim();
+  try {
+    return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120_000, maxBuffer: 8 * 1024 * 1024, ...options }).trim();
+  } catch (error) {
+    const detail = failureDetail(error);
+    if (detail) error.message += '\n' + detail;
+    throw error;
+  }
 }
 
 export async function reconcile(root, {

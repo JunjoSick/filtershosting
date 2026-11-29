@@ -106,7 +106,7 @@ export async function collect(site, { get, now = Date.now(), signal }) {
     for (let page = 1; page <= 4; page++) {
       const u = new URL('/wp-json/wp/v2/posts', SITES[site]);
       u.search = new URLSearchParams({ per_page: '100', orderby: 'modified', order: 'desc', page: String(page), _fields: 'id,link,date_gmt,modified_gmt,content' });
-      const response = await get(u.href); const rows = JSON.parse(response.text);
+      const response = await get(u.href, { json: true }); const rows = JSON.parse(response.text);
       const pages = Number(response.headers.get('x-wp-totalpages'));
       if (!Array.isArray(rows) || !Number.isInteger(pages) || pages < page || rows.length > 100) throw new Error('Invalid WP page/headers');
       for (const r of rows) {
@@ -157,8 +157,16 @@ export async function collect(site, { get, now = Date.now(), signal }) {
   return { records, complete: true, reviewOnly: true };
 }
 
+// A WordPress REST endpoint can answer 200 with an HTML cache/error/challenge
+// page. Name it (content type plus a short sanitized <title>) and retry it like
+// a transport error instead of surfacing a bare JSON.parse failure.
+export function describeNonJSON(text, headers) {
+  const type = String(headers?.get?.('content-type') || 'unknown').slice(0, 60);
+  const title = (text.match(/<title[^>]*>([^<]{0,200})/i)?.[1] || '').replace(/[^\p{L}\p{N} .,:;!?'()\-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return `Non-JSON response (${type}${title ? `, title "${title}"` : ''})`;
+}
 export function httpClient({ fetcher = fetch, wait = ms => new Promise(r => setTimeout(r, ms)), signal, requestTimeoutMs = 15000 } = {}) {
-  return async url => {
+  return async (url, { json = false } = {}) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         signal?.throwIfAborted();
@@ -169,7 +177,9 @@ export function httpClient({ fetcher = fetch, wait = ms => new Promise(r => setT
         let text = ''; const reader = response.body.getReader(); const decoder = new TextDecoder(); let bytes = 0;
         try { for (;;) { const { done, value } = await reader.read(); if (done) break; bytes += value.length; if (bytes > 4_000_000) throw Object.assign(new Error('Response too large'), { terminal: true }); text += decoder.decode(value, { stream: true }); } }
         finally { await reader.cancel(); }
-        text += decoder.decode(); return { text, headers: response.headers };
+        text += decoder.decode();
+        if (json && !/^\s*[[{]/.test(text)) throw new Error(describeNonJSON(text, response.headers));
+        return { text, headers: response.headers };
       } catch (error) { if (signal?.aborted || error.terminal || attempt === 1) throw error; await wait(1000); }
     }
   };
