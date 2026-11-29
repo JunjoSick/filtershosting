@@ -4,7 +4,7 @@ import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:http';
-import { classify, collect, registry, exactPath, build, check, load, discover, httpClient } from '../tools/article-cards.mjs';
+import { classify, stripFeedFooter, describeNonJSON, collect, registry, exactPath, build, check, load, discover, httpClient } from '../tools/article-cards.mjs';
 import { DisclosureClassifier } from '../tools/article-classifier.mjs';
 import { parseRSSDate } from '../tools/article-rss.mjs';
 const repo = new URL('../', import.meta.url).pathname;
@@ -277,4 +277,47 @@ test('actual classifier worker is cancellable during parsing and recovers after 
   assert.equal((await pool.classify('gdc', '<p>CONTENUTO SPONSORIZZATO</p>')).decision, 'block');
   pool.timeoutMs = 5; assert.equal((await pool.classify('gdc', heavy)).reason, 'classification-time-limit');
   pool.timeoutMs = 1000; assert.equal((await pool.classify('gdc', '<p>CONTENUTO SPONSORIZZATO</p>')).decision, 'block');
+});
+
+// Shape observed on live Gazzettino del Chianti feed items (Nov 2026).
+const gdcLive = (link = 'https://www.gazzettinodelchianti.it/invented-live/', footer = `<p>L'articolo <a rel="nofollow" href="${link}">Invented title</a> proviene da <a rel="nofollow" href="https://www.gazzettinodelchianti.it">Gazzettino del Chianti</a>.</p>`) =>
+  '<p>Il negozio immaginario apre domenica con una degustazione.</p><pre style="text-align: right;"><strong>(CONTENUTO SPONSORIZZATO)</strong></pre><p>©RIPRODUZIONE RISERVATA</p><p>&nbsp;</p>\n' + footer;
+test('live GDC shape: right-aligned PRE label plus feed footer is a block', async t => {
+  assert.equal(classify('gdc', '<p>Text.</p><pre style="text-align: right;"><strong>(CONTENUTO SPONSORIZZATO)</strong></pre><p>©RIPRODUZIONE RISERVATA</p>'), 'block');
+  for (const style of ['text-align:center', 'TEXT-ALIGN: Left;', 'text-align: justify']) assert.equal(classify('gdc', `<p style="${style}">CONTENUTO SPONSORIZZATO</p>`), 'block', style);
+  for (const style of ['text-align: right; display:none', 'text-align: right; color: white', 'text-align:/**/right', 'text-align: var(--a)', 'text-align: right !important']) assert.equal(classify('gdc', `<p style="${style}">CONTENUTO SPONSORIZZATO</p>`), 'review', style);
+  assert.equal(classify('gdc', gdcLive()), 'review', 'footer alone still blocks the terminal rule');
+  const root = await fixture(t);
+  const report = await discover(root, { now: Date.parse('2026-10-03T12:00Z'), log: () => {}, get: async u => { if (u.startsWith('https://www.gazzettinodelchianti.it')) return { text: rss(gdcLive('https://www.gazzettinodelchianti.it/invented-safe/')) }; throw Error('invented offline'); } });
+  assert.equal(report.gdc.status, 'complete'); assert.equal(report.gdc.added, 1); assert.deepEqual((await load(root)).sites.gdc.additions, ['/invented-safe/']);
+});
+test('feed footer is stripped only for the exact trailing self-link shape', () => {
+  const link = 'https://www.gazzettinodelchianti.it/a/'; const origin = 'https://www.gazzettinodelchianti.it';
+  const body = '<p>CONTENUTO SPONSORIZZATO</p>';
+  const ok = `<p>L'articolo <a href="${link}">A</a> proviene da <a href="${origin}">GdC</a>.</p>`;
+  assert.equal(stripFeedFooter(body + ok, { link, origin }), body);
+  for (const footer of [
+    `<p>L'articolo <a href="https://evil.invalid/">A</a> proviene da <a href="${origin}">GdC</a>.</p>`,
+    `<p>Solo <a href="${origin}">home</a>.</p>`,
+    `<p class="x">L'articolo <a href="${link}">A</a>.</p>`,
+    `<p>L'articolo <a href="${link}" style="display:none">A</a>.</p>`,
+    `<p>L'articolo <a href="${link}"><img src="x"></a>.</p>`,
+    `<div>L'articolo <a href="${link}">A</a>.</div>`,
+    `<p>L'articolo <a href="${link}">A</a> ${'lungo '.repeat(120)}</p>`,
+  ]) assert.equal(stripFeedFooter(body + footer, { link, origin }), body + footer, footer);
+  assert.equal(stripFeedFooter(body + ok + '<p>Editorial after.</p>', { link, origin }), body + ok + '<p>Editorial after.</p>');
+});
+
+test('HTML served as 200 to a JSON request is named and retried once', async () => {
+  let calls = 0; let waits = 0;
+  const page = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>';
+  const client = httpClient({ fetcher: async () => { calls++; return new Response(page, { headers: { 'content-type': 'text/html; charset=UTF-8' } }); }, wait: async () => { waits++; } });
+  await assert.rejects(client('https://example.invalid', { json: true }), /Non-JSON response \(text\/html; charset=UTF-8, title "Just a moment\.\.\."\)/);
+  assert.equal(calls, 2); assert.equal(waits, 1);
+  calls = 0; assert.equal((await client('https://example.invalid')).text, page); assert.equal(calls, 1);
+  calls = 0; let first = true;
+  const recovering = httpClient({ fetcher: async () => { calls++; if (first) { first = false; return new Response(page); } return new Response('[]'); }, wait: async () => {} });
+  assert.equal((await recovering('https://example.invalid', { json: true })).text, '[]'); assert.equal(calls, 2);
+  assert.equal(describeNonJSON('<title>Errore\u0007 "503"</title>', new Headers()), 'Non-JSON response (unknown, title "Errore 503")');
+  assert.equal(describeNonJSON('<title><script>x</script></title>', new Headers()), 'Non-JSON response (unknown)');
 });

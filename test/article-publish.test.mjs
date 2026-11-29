@@ -5,7 +5,7 @@ import { cpSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { reconcile, runCommand } from '../tools/publish-article-cards.mjs';
+import { reconcile, runCommand, failureDetail } from '../tools/publish-article-cards.mjs';
 const repo = new URL('../', import.meta.url).pathname;
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
 const isPush = (c, a) => c === 'git' && a.includes('push');
@@ -98,4 +98,9 @@ test('a concurrent main advance during a no-op triggers a fresh no-op without pu
     if(c==='git'&&a.includes('fetch')&&++fetches===2){git(f.seed,'fetch','origin','main');git(f.seed,'reset','--hard','FETCH_HEAD');execFileSync('node',['-e',"require('fs').writeFileSync('other-writer.txt','kept\\n')"],{cwd:f.seed});git(f.seed,'add','.');git(f.seed,'commit','-m','Concurrent no-op advance');git(f.seed,'push','origin','main');}
     return f.run(c,a,o);
   }});assert.equal(result.status,'current');assert.equal(result.attempt,2);assert.equal(pushes,0);assert.equal(git(f.remote,'show','main:other-writer.txt'),'kept');f.clean();
+});
+
+test('failed subprocesses keep failing test names and the stderr tail', () => {
+  assert.throws(() => runCommand(process.execPath, ['-e', 'console.log("ok 1 - a\\nnot ok 2 - flaky timing"); console.error("boom"); process.exit(1)']), error => /not ok 2 - flaky timing/.test(error.message) && /boom/.test(error.message));
+  assert.equal(failureDetail({}), '');
 });
