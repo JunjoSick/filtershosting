@@ -11,6 +11,31 @@ const labels = {
 const supported = new Set(['MAIN', 'ARTICLE', 'SECTION', 'DIV', 'P', 'PRE', 'BR', 'SPAN', 'STRONG', 'B', 'EM', 'I', 'SMALL', 'U']);
 const active = new Set(['STYLE', 'SCRIPT', 'LINK', 'IFRAME', 'OBJECT', 'EMBED']);
 const normalize = text => text.replace(/\s+/g, ' ').trim();
+// The only attribute tolerated on the evidence chain: a lone horizontal
+// alignment declaration. It cannot hide, move or overlay text. Everything else
+// (any other declaration, comments, var(), class, id, aria-*) stays review-only.
+const inertStyle = /^\s*text-align\s*:\s*(?:left|right|center|justify)\s*;?\s*$/i;
+const inertAttribute = attribute => attribute.name.toLowerCase() === 'style' && inertStyle.test(attribute.value);
+
+// WordPress/Yoast RSS appends a trailing "L'articolo <a>…</a> proviene da
+// <a>…</a>." paragraph that is not part of the post body. Its links make the
+// label look non-terminal. Remove it only when it is the last block, has no
+// attributes, contains nothing but href/rel anchors, links to this exact item,
+// and links nowhere except the item and the site root. Otherwise keep the body.
+export function stripFeedFooter(html, { link, origin }) {
+  if (typeof html !== 'string' || typeof link !== 'string' || typeof origin !== 'string' || html.length > 2_000_000) return html;
+  const { document } = parseHTML('<html><body><main></main></body></html>');
+  const root = document.querySelector('main'); root.innerHTML = html;
+  let last = root.lastChild;
+  while (last && last.nodeType === 3 && !last.textContent.trim()) last = last.previousSibling;
+  if (!last || last.nodeType !== 1 || last.tagName !== 'P' || last.attributes.length || last.textContent.length > 600) return html;
+  const elements = [...last.querySelectorAll('*')];
+  const targets = new Set([link, origin, origin + '/']);
+  if (!elements.length || elements.some(a => a.tagName !== 'A' || [...a.attributes].some(x => !['href', 'rel'].includes(x.name.toLowerCase())) || !targets.has(a.getAttribute('href')))) return html;
+  if (!elements.some(a => a.getAttribute('href') === link)) return html;
+  last.remove();
+  return root.innerHTML;
+}
 
 const empty = () => ({ text: '', long: false, lastLine: '', lineLong: false, br: false });
 function append(to, child) {
@@ -50,7 +75,7 @@ export function classify(site, html, { budgetMs = 250, maxNodes = 50000, maxDept
         // image/link. Ordinary href/src/class/id/style attributes are not.
         if (attribute.name.toLowerCase().startsWith('on')) return 'review';
       }
-      plain = supported.has(tag) && attributes.length === 0;
+      plain = supported.has(tag) && [...attributes].every(inertAttribute);
     }
     const eligibleContext = context && plain;
     metadata.set(node, { summary: empty(), tail: '', context: eligibleContext, plainTree: plain }); nodes.push(node);

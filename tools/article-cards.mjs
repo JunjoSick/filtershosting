@@ -6,7 +6,8 @@ import { parseHTML } from 'linkedom';
 import { DisclosureClassifier } from './article-classifier.mjs';
 import { parseRSS } from './article-rss.mjs';
 import { nativeRules } from './article-native-css.mjs';
-export { classify } from './article-disclosure.mjs';
+import { stripFeedFooter } from './article-disclosure.mjs';
+export { classify, stripFeedFooter } from './article-disclosure.mjs';
 
 export const SITES = {
   gdc: 'https://www.gazzettinodelchianti.it',
@@ -131,7 +132,7 @@ export async function collect(site, { get, now = Date.now(), signal }) {
           const { published } = item;
           if (!Number.isFinite(published) || published > now + 300000) throw new Error('Missing RSS date/body');
           oldest = Math.min(oldest, published);
-          records.push(item);
+          records.push({ ...item, html: stripFeedFooter(item.html, { link: item.url, origin: SITES.gdc }) });
         }
         if (oldest < now - 7 * 86400000 || items.length < 10) { ended = true; break; }
       }
