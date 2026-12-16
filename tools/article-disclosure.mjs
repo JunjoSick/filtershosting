@@ -1,5 +1,5 @@
 import { parseHTML } from 'linkedom';
-import { colliDropCapStyle, colliIntro, gdcEmptyParagraph, gdcGallery, stripGdcAttribution } from './article-publisher-markup.mjs';
+import { colliDropCapStyle, colliIntro, gdcEmptyParagraph, gdcGallery, stripFeedAttribution } from './article-publisher-markup.mjs';
 
 const labels = {
   gdc: /^(?:CONTENUTO SPONSORIZZATO|\(CONTENUTO SPONSORIZZATO\))$/i,
@@ -31,7 +31,7 @@ function append(to, child) {
 }
 const tailJoin = (a, b) => normalize(a + ' ' + b).slice(0, 600);
 
-export function classify(site, html, { link, budgetMs = 250, maxNodes = 50000, maxDepth = 128, metrics = {} } = {}) {
+export function classify(site, html, { link, colliFeed = false, budgetMs = 250, maxNodes = 50000, maxDepth = 128, metrics = {} } = {}) {
   // Diagnostics describe the evidence contract, never a keep/ad decision.
   // Clear prior results if a caller reuses its metrics object.
   delete metrics.reason; delete metrics.limited;
@@ -43,7 +43,10 @@ export function classify(site, html, { link, budgetMs = 250, maxNodes = 50000, m
   if (budgetMs <= 0) return limit('time-limit');
   const { document } = parseHTML('<html><body><main></main></body></html>');
   const root = document.querySelector('main'); root.innerHTML = html;
-  if (site === 'gdc') stripGdcAttribution(root, link);
+  if (site === 'gdc') stripFeedAttribution(root, site, link);
+  // RSS tracking parameters are not registry identities. Require independent
+  // corroboration from the publisher's untracked self-link on this exact item.
+  if (site === 'colli' && colliFeed && !stripFeedAttribution(root, site, link)) return review('unverified-feed-attribution');
   let introStyle;
   const nodes = []; const metadata = new Map(); const stack = [{ node: root, depth: 0, context: true }];
   metrics.nodes = 0; metrics.operations = 0;

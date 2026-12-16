@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto';
 
-const gdc = 'https://www.gazzettinodelchianti.it';
+const publishers = {
+  gdc: ['https://www.gazzettinodelchianti.it', 'Il Gazzettino del Chianti e delle colline fiorentine'],
+  colli: ['https://daicollifiorentini.it', 'Notizie in Tempo Reale dal Territorio'],
+};
 // Entities in titles can produce adjacent text nodes in linkedom.
 const textOnly = el => el.firstChild && [...el.childNodes].every(child => child.nodeType === 3);
 const onlyAttributes = (node, attrs) => node?.attributes?.length === Object.keys(attrs).length &&
   Object.entries(attrs).every(([name, value]) => node.getAttribute(name) === value);
 
-// The last paragraph of the GDC RSS item is an attribution added by the feed.
+// The last paragraph of these RSS items is an attribution added by the feed.
 // A short self-link, even an exact one, is insufficient. Verify the entire
 // paragraph and both destinations before removing anything from the worker DOM.
-export function stripGdcAttribution(root, link) {
-  if (typeof link !== 'string' || !link.startsWith(gdc + '/') || link === gdc + '/') return;
+export function stripFeedAttribution(root, site, link) {
+  const [origin, name] = publishers[site];
+  if (typeof link !== 'string' || !link.startsWith(origin + '/') || link === origin + '/') return;
   let p = root.lastChild;
   while (p?.nodeType === 3 && !p.textContent.trim()) p = p.previousSibling;
   if (p?.tagName !== 'P' || p.attributes.length || p.childNodes.length !== 5) return;
@@ -19,9 +23,10 @@ export function stripGdcAttribution(root, link) {
       end.nodeType !== 3 || end.data !== '.') return;
   const anchor = (el, href) => el.tagName === 'A' && textOnly(el) &&
     (onlyAttributes(el, { href }) || onlyAttributes(el, { href, rel: 'nofollow' }));
-  if (!anchor(article, link) || !article.textContent.trim() || !(anchor(publisher, gdc) || anchor(publisher, gdc + '/')) ||
-      publisher.textContent !== 'Il Gazzettino del Chianti e delle colline fiorentine' || p.textContent.length > 600) return;
+  if (!anchor(article, link) || !article.textContent.trim() || !(anchor(publisher, origin) || anchor(publisher, origin + '/')) ||
+      publisher.textContent !== name || p.textContent.length > 600) return;
   p.remove();
+  return true;
 }
 
 // Only this complete Newspaper gallery stylesheet is inert for a plain

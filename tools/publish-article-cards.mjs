@@ -36,8 +36,15 @@ export function discoverySummary(report) {
     attention += flagged;
     rows.push(`| ${name} | ${r.reviewOnly ? 'review only' : r.status} | ${r.records ?? '—'} | ${r.added ?? '—'} | ${review.length} | ${flagged} |`);
   }
+  if (report.colli?.status === 'published-only') rows.push('', '**Dai Colli used public RSS.** The JSON endpoint returned HTML. The feed covered seven days of new posts. Edits to older posts could not be checked.');
   if (attention) rows.push('', '**Check** counts invalid URLs, unresolved recent GDC search results and other disclosure or processing holds. See the discovery log for exact paths and reasons.');
   return { markdown: rows.join('\n') + '\n', attention };
+}
+// RSS can recover new publications without claiming modification coverage.
+// A simultaneous failure on any other site must still fail the job.
+export function discoveryFailures(report) {
+  return Object.entries(report || {}).filter(([, r]) => ['failed', 'bounded-gap'].includes(r.status))
+    .map(([s, r]) => `${s}: ${r.status}${r.reason ? ' (' + r.reason + ')' : ''}`).join('; ');
 }
 export function runCommand(command, args, options) {
   try {
@@ -110,7 +117,9 @@ export async function reconcile(root, {
         const output = run('node', ['tools/article-cards.mjs', 'discover', '--report', reportFile], { cwd: checkout, env: localEnv, timeout: budget });
         if (output) log(output);
         lastReport = JSON.parse(await readFile(reportFile, 'utf8'));
-        if (Object.keys(lastReport).sort().join() !== 'colli,firenze,gdc,quiantella' || Object.values(lastReport).some(r => !['complete', 'failed', 'bounded-gap'].includes(r?.status))) throw new Error('Invalid discovery report');
+        if (Object.keys(lastReport).sort().join() !== 'colli,firenze,gdc,quiantella' ||
+            Object.entries(lastReport).some(([site, r]) => !['complete', 'failed', 'bounded-gap'].includes(r?.status) &&
+              !(site === 'colli' && r?.status === 'published-only' && r.records > 0 && r.reason))) throw new Error('Invalid discovery report');
         local(checkout, 'node', ['tools/article-cards.mjs', 'check']);
         local(checkout, 'node', ['tools/article-cards-commit.mjs']);
       }
@@ -162,8 +171,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const { markdown, attention } = discoverySummary(result.report);
     if (attention) console.warn(`::warning title=Article discovery needs review::Check ${attention} unresolved result(s) in the discovery log. No ambiguous path was added.`);
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `${message}\n\n${markdown}`);
-    if (result.partial) {
-      const failures = Object.entries(result.report).filter(([, r]) => r.status !== 'complete').map(([s, r]) => `${s}: ${r.status}${r.reason ? ' (' + r.reason + ')' : ''}`).join('; ');
+    if (result.report?.colli?.status === 'published-only') {
+      console.warn('::warning title=Dai Colli used public RSS::The JSON endpoint returned HTML. Seven days of new posts were checked. Edits to older posts could not be checked.');
+    }
+    const failures = discoveryFailures(result.report);
+    if (failures) {
       console.error('Successful sites reconciled; other sites kept last-good state: ' + failures);
       if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `Partial discovery: ${failures}. Complete sites were reconciled; failed/incomplete sites retained last-good data.\n`);
       process.exitCode = 2;

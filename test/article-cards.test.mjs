@@ -499,3 +499,98 @@ test('HTML served as 200 to a JSON request is named and retried once', async () 
   assert.equal(describeNonJSON('<title>Errore\u0007 "503"</title>', new Headers()), 'Non-JSON response (unknown, title "Errore 503")');
   assert.equal(describeNonJSON('<title><script>x</script></title>', new Headers()), 'Non-JSON response (unknown)');
 });
+
+const colliRoot = 'https://daicollifiorentini.it';
+const colliNow = Date.parse('2026-10-12T12:00:00Z');
+const recent = 'Sun, 11 Oct 2026 10:00:00 GMT';
+const earlier = 'Fri, 02 Oct 2026 10:00:00 GMT';
+const feed = (...items) => `<rss xmlns:c="http://purl.org/rss/1.0/modules/content/"><channel>${items.join('')}</channel></rss>`;
+function feedItem(slug, date = recent, html = '<p>Articolo ADV</p>') {
+  const link = `${colliRoot}/${slug}/`;
+  const footer = `<p>L'articolo <a href="${link}">Invented &amp; hypothetical</a> proviene da <a href="${colliRoot}">Notizie in Tempo Reale dal Territorio</a>.</p>`;
+  return `<item><link>${link}?utm_source=rss&amp;utm_medium=rss&amp;utm_campaign=${slug}</link><pubDate>${date}</pubDate><c:encoded><![CDATA[${html}${footer}]]></c:encoded></item>`;
+}
+const oldItem = feedItem('invented-older', earlier, '<p>Old article</p>');
+const wpHTML = () => new Response('<title>One moment, please...</title>', { headers: { 'content-type': 'text/html; charset=UTF-8' } });
+function fallbackScan(root, pages, wp = wpHTML) {
+  const calls = []; const waits = [];
+  const get = httpClient({ wait: async ms => waits.push(ms), fetcher: async (url, options) => {
+    if (!url.startsWith(colliRoot + '/')) return new Response('', { status: 403 });
+    calls.push(url);
+    if (url.startsWith(colliRoot + '/wp-json/')) {
+      assert.equal(options.headers.Accept, 'application/json');
+      return wp(url);
+    }
+    const page = Number(new URL(url).searchParams.get('paged') || 1);
+    return new Response(pages[page - 1], { headers: { 'content-type': 'application/rss+xml' } });
+  } });
+  return discover(root, { get, now: colliNow, log: () => {} }).then(({ colli }) => ({ colli, calls, waits }));
+}
+test('the public Colli feed recovers new posts after HTML, with exact tracking and self-link checks', async t => {
+  const root = await fixture(t);
+  const first = feed(feedItem('invented-feed'),
+    feedItem('invented-wrong-self').replace('href="' + colliRoot + '/invented-wrong-self/', 'href="' + colliRoot + '/another/'),
+    feedItem('invented-wrong-publisher').replace('Notizie in Tempo Reale dal Territorio', 'Other'),
+    feedItem('invented-hidden', recent, '<p hidden>Articolo ADV</p>'),
+    ...Array.from({ length: 6 }, (_, i) => feedItem('ordinary-' + i, recent, '<p>Ordinary article.</p>')));
+  const pages = [first, feed(oldItem)];
+  const { colli, calls, waits } = await fallbackScan(root, pages);
+  assert.equal(colli.status, 'published-only'); assert.equal(colli.added, 1); assert.equal(colli.records, 11);
+  assert.match(colli.reason, /Non-JSON response/);
+  assert.deepEqual(waits, [5000]);
+  assert.equal(calls.length, 4); assert.equal(calls[0], calls[1]);
+  assert.deepEqual(calls.slice(2), [colliRoot + '/feed/', colliRoot + '/feed/?paged=2']);
+  assert.deepEqual(colli.review.slice(0, 3).map(r => r.reason), ['unverified-feed-attribution', 'unverified-feed-attribution', 'unsupported-disclosure-context']);
+  assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli', '/invented-feed/'));
+  await check(root);
+  const before = await readFile(path.join(root, 'fucksponsors.txt'));
+  assert.equal((await fallbackScan(root, pages)).colli.added, 0);
+  assert.deepEqual(await readFile(path.join(root, 'fucksponsors.txt')), before);
+  const resumed = await fallbackScan(root, [], () => new Response(JSON.stringify([record('colli', '/invented-resumed/')]), { headers: { 'x-wp-totalpages': '1' } }));
+  assert.equal(resumed.calls.length, 1); assert.equal(resumed.colli.status, 'complete'); assert.equal(resumed.colli.added, 1);
+  assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli', '/invented-feed/', '/invented-resumed/'));
+  assert.ok(!(await readFile(path.join(root, 'fucksponsors.txt'))).equals(before));
+});
+test('Colli fallback never publishes a stale, incomplete, duplicate, malformed or out-of-order feed', async t => {
+  const root = await fixture(t); const item = feedItem('invented-feed');
+  for (const xml of [feed(item), feed(oldItem), feed(item, item, oldItem), feed(oldItem, item), feed(item, oldItem).slice(0, -3),
+    feed(item, oldItem).replaceAll('Notizie in Tempo Reale dal Territorio', 'Unknown'),
+    feed(item.replace('utm_campaign=invented-feed', 'utm_campaign=unrelated'), oldItem),
+    feed(item.replace('utm_source=rss', 'route=something'), oldItem),
+    feed(item.replace(colliRoot, 'https://example.invalid'), oldItem),
+    feed(item.replace(recent, 'Tue, 13 Oct 2026 10:00:00 GMT'), oldItem)]) {
+    const { colli } = await fallbackScan(root, [xml]);
+    assert.ok(['failed', 'bounded-gap'].includes(colli.status)); assert.ok(!colli.added);
+    assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli'));
+  }
+  await check(root);
+});
+test('no Colli RSS fallback on denied requests, malformed JSON or a failed non-HTML response', async t => {
+  const root = await fixture(t);
+  for (const reply of [() => new Response('', { status: 403 }), () => new Response('', { status: 429 }),
+    () => new Response('[broken JSON'), () => new Response('unrecognized'), () => new Response('unavailable', { status: 503 })]) {
+    const { colli, calls } = await fallbackScan(root, [feed(feedItem('invented-feed'), oldItem)], reply);
+    assert.equal(colli.status, 'failed');
+    assert.ok(!calls.some(url => url.includes('/feed/')));
+  }
+  assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli'));
+});
+test('Colli cannot spend the three Firenze requests or mix an incomplete REST page with RSS', async t => {
+  const root = await fixture(t); let count = 0; let feeds = 0;
+  const report = await discover(root, { now: colliNow, log: () => {}, get: async url => {
+    count++;
+    const u = new URL(url); const page = Number(u.searchParams.get('page') || u.searchParams.get('paged'));
+    if (u.hostname.includes('gazzettino')) {
+      const recentItem = rss('<p>News.</p>').match(/<item>.*<\/item>/)[0].replace('Fri, 02 Oct 2026 10:00:00 GMT', recent);
+      return { text: page === 3 ? rss('<p>Old.</p>') : feed(recentItem.repeat(10)).replace('xmlns:c=', 'xmlns:content=') };
+    }
+    if (u.hostname.includes('firenze')) return { text: '<article class="thumb-info"><a href="/news.html">News</a></article>' };
+    if (u.pathname === '/feed/') { feeds++; throw Error('budget exceeded'); }
+    const site = u.origin === colliRoot ? 'colli' : 'quiantella';
+    if (site === 'colli' && page === 4) throw Object.assign(Error('HTML'), { code: 'WP_HTML_RESPONSE' });
+    return response([{ ...record(site, '/invented-early/'), modified_gmt: '2026-10-11T12:00:00' }], 4);
+  } });
+  assert.equal(count, 17); assert.equal(feeds, 0); assert.equal(report.firenze.status, 'complete');
+  assert.equal(report.colli.status, 'bounded-gap'); assert.equal(report.colli.added, 0);
+  assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli'));
+});
