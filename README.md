@@ -44,6 +44,11 @@ Requires modern uBO or AdGuard with native `:has()` support; older clients are
 unsupported. Android/device integration has not been verified. The article updater runs daily at 05:43 UTC (GitHub scheduling is best effort). See [coverage and client limits](docs/article-cards.md).
 The draft `sponsored-article-cards.txt` URL remains a generated compatibility alias.
 
+The [December 15 review](docs/reviews/2026-12-15-recovery.md) restored 55 missed
+articles. Refresh the subscription or update the userscript to 1.0.6 or later
+and let its registry refresh. Older cards can then be hidden when they reappear.
+The daily scan overlaps seven days. It does not automatically replay long outages.
+
 ### fuckquiantella
 
 For `quiantella.it`.

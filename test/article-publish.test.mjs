@@ -5,8 +5,10 @@ import { cpSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { reconcile, runCommand, failureDetail } from '../tools/publish-article-cards.mjs';
-const repo = new URL('../', import.meta.url).pathname;
+import { fileURLToPath } from 'node:url';
+import { reconcile, runCommand, failureDetail, discoverySummary } from '../tools/publish-article-cards.mjs';
+import { DISCOVERY_PROCESS_MS } from '../tools/article-cards.mjs';
+const repo = fileURLToPath(new URL('../', import.meta.url));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
 const isPush = (c, a) => c === 'git' && a.includes('push');
 async function fixture(t, enabled = true) {
@@ -38,7 +40,7 @@ global.fetch=async(url,options)=>{
       cpSync(path.join(repo,'node_modules'),path.join(options.cwd,'node_modules'),{recursive:true}); return '';
     }
     if(command==='node'&&args[0]==='tools/article-cards.mjs'&&args[1]==='discover') {
-      assert.equal(options.timeout,600000);
+      assert.equal(options.timeout,DISCOVERY_PROCESS_MS);
       assert.equal(options.env.GH_TOKEN,undefined);assert.equal(options.env.GITHUB_TOKEN,undefined);
       return runCommand(command,args,{...options,env:{...options.env,NODE_OPTIONS:'--require '+path.join(options.cwd,'fixture-http.cjs')}});
     }
@@ -63,7 +65,9 @@ test('actual publisher rejects ambiguous RSS dates and cannot commit the invente
   await f.change('fixture-http.cjs', "if(process.env.GH_TOKEN||process.env.GITHUB_TOKEN)throw Error('credential leak');global.fetch=async url=>url.startsWith('https://www.gazzettinodelchianti.it')?new Response(" + JSON.stringify(xml) + "):new Response('',{status:403});\n");
   const before = f.head(); const result = await f.publish({ maxAttempts: 1 });
   assert.equal(result.status, 'current'); assert.equal(result.partial, true); assert.equal(result.report.gdc.status, 'failed'); assert.match(result.report.gdc.reason, /RSS UTC date/);
-  assert.equal(f.head(), before); assert.deepEqual(JSON.parse(git(f.remote, 'show', 'main:article-cards/state.json')).sites.gdc.additions, []); f.clean();
+  assert.equal(f.head(), before);
+  assert.ok(!git(f.remote, 'show', 'main:article-cards/state.json').includes('invented-date-ambiguity'));
+  f.clean();
 });
 test('normal push race rebuilds from concurrent main in another fresh worktree',async t=>{
   const f=await fixture(t); let raced=false; const dirs=[];
@@ -103,4 +107,24 @@ test('a concurrent main advance during a no-op triggers a fresh no-op without pu
 test('failed subprocesses keep failing test names and the stderr tail', () => {
   assert.throws(() => runCommand(process.execPath, ['-e', 'console.log("ok 1 - a\\nnot ok 2 - flaky timing"); console.error("boom"); process.exit(1)']), error => /not ok 2 - flaky timing/.test(error.message) && /boom/.test(error.message));
   assert.equal(failureDetail({}), '');
+  assert.equal(failureDetail({ stdout: '✔ passes\n✖ timing out (12ms)\nℹ tests 2\n', stderr: 'boom\n' }), '✖ timing out (12ms)\nboom');
+  assert.ok(failureDetail({ stdout: '✖ ' + 'x'.repeat(8000) }).length <= 4000);
+});
+
+test('daily summary calls out a silent GDC regression and worker trouble without copying paths', () => {
+  const site = (...reasons) => ({ status: 'complete', records: reasons.length, added: 0,
+    review: reasons.map(reason => ({ path: '/private-fixture/', reason })) });
+  const report = {
+    gdc: site('historical-or-unverified-date', 'document-active-content', 'unsafe-disclosure-tail'),
+    quiantella: site('no-supported-disclosure', 'document-active-content', 'classification-time-limit'),
+    colli: { ...site('unsupported-disclosure-context'), invalidURLs: 1 },
+    firenze: { ...site('ambiguous-disclosure'), reviewOnly: true },
+  };
+  const { attention, markdown } = discoverySummary(report);
+  assert.equal(attention, 5);
+  assert.ok(markdown.includes('| Gazzettino | complete | 3 | 0 | 3 | 2 |'));
+  assert.ok(markdown.includes('| Firenze | review only | 1 | 0 | 1 | 0 |'));
+  assert.ok(!markdown.includes('private-fixture'));
+  assert.equal(discoverySummary({ gdc: site('historical-or-unverified-date'), colli: site('no-supported-disclosure') }).attention, 0);
+  assert.equal(discoverySummary().markdown, '');
 });

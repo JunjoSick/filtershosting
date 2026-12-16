@@ -13,7 +13,9 @@ test('applied native subscription, ExtendedCss negative control and userscript l
   const legacy = JSON.parse(await readFile(new URL('./fixtures/article-legacy-extended-rule.json', import.meta.url), 'utf8')).rule.split('#?#')[1];
   const p = JSON.parse(await readFile(path.join(root, 'article-cards/registries/gazzettinodelchianti.it.json'), 'utf8')).paths[0];
   const card = (href, id = 'card') => `<div id="${id}" class="td_module_flex td_module_wrap td-cpt-post"><div class="td-module-container"><div class="td-module-meta-info"><h3 class="td-module-title"><a href="${href}">Invented title</a></h3></div></div></div>`;
-  const browser = await launchBrowser();
+  // A cold profile can take longer than 15s on a busy runner. Keep the
+  // browser mandatory and bounded, with separate timeouts for CDP commands.
+  const browser = await launchBrowser({ startupTimeoutMs: 45_000 });
   t.after(() => browser.close());
   const { port } = browser;
   console.log('Browser test runtime:', JSON.stringify({executable:browser.executable,version:browser.version}));

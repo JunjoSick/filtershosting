@@ -3,11 +3,16 @@ import { test } from 'node:test';
 import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
-import { classify, stripFeedFooter, describeNonJSON, collect, registry, exactPath, build, check, load, discover, httpClient } from '../tools/article-cards.mjs';
+import { classify, describeNonJSON, collect, registry, exactPath, build, check, load, discover, httpClient } from '../tools/article-cards.mjs';
 import { DisclosureClassifier } from '../tools/article-classifier.mjs';
 import { parseRSSDate } from '../tools/article-rss.mjs';
-const repo = new URL('../', import.meta.url).pathname;
+const repo = fileURLToPath(new URL('../', import.meta.url));
+// Each fixture starts with a copy of the published state. Only the baseline
+// is frozen. Keep every earlier addition when checking the simulated run.
+const published = await load(repo);
+const expectedAdditions = (site, ...extra) => [...published.sites[site].additions, ...extra].sort();
 const disclosureMatrix = JSON.parse(await readFile(new URL('./fixtures/article-disclosure-matrix.json', import.meta.url), 'utf8'));
 const response = (rows, pages = 1) => ({ text: JSON.stringify(rows), headers: new Headers({ 'x-wp-totalpages': String(pages) }) });
 const record = (site = 'colli', url = '/invented-new/', html = '<p>Articolo ADV</p>') => ({ id: 1, link: (site === 'colli' ? 'https://daicollifiorentini.it' : 'https://www.quiantella.it') + url, date_gmt: '2026-10-02T10:00:00', modified_gmt: '2026-10-02T10:01:00', content: { rendered: html } });
@@ -19,8 +24,12 @@ async function fixture(t) {
   return root;
 }
 test('frozen baseline and unchanged build stay byte-stable', async t => {
-  const root = await fixture(t); const s = await load(root); assert.equal(await build(root), 0); await check(root);
-  assert.equal(Object.values(s.sites).reduce((sum, s) => sum + s.additions.length, 0), 0);
+  const root = await fixture(t);
+  const stateFile = path.join(root, 'article-cards/state.json');
+  const before = await readFile(stateFile);
+  assert.equal(await build(root), 0);
+  await check(root);
+  assert.deepEqual(await readFile(stateFile), before);
 });
 test('canonical paths retain encoding/slashes and reject aliases/query routes', () => {
   assert.equal(exactPath('colli', '/invented%20encoded/'), '/invented%20encoded/');
@@ -84,18 +93,20 @@ test('discovery logs explain held evidence without publishing it', async t => {
   for (const row of report.colli.review) assert.deepEqual(Object.keys(row).sort(), ['path', 'reason']);
   for (const [i, name] of names.entries()) assert.deepEqual(await readFile(path.join(root, name)), before[i], name);
 });
-test('invented RSS gallery, styled PRE and linked attribution each retain their evidence guard', () => {
+test('gallery markup and linked attribution still hold a right-aligned disclosure for review', () => {
   // Reproduce the observed structures using invented text/URLs, not live bodies.
   const label = '<pre style="text-align: right;"><strong>(CONTENUTO SPONSORIZZATO)</strong></pre>';
   const plain = '<pre><strong>(CONTENUTO SPONSORIZZATO)</strong></pre>';
   const footer = '<p>Invented article <a href="https://example.invalid/story/">Story</a> from <a href="https://example.invalid/">Publisher</a>.</p>';
   for (const [html, reason] of [
     ['<style type="text/css">.invented-gallery { color: black }</style><div>Gallery</div>' + label + footer, 'document-active-content'],
-    [label + footer, 'unsupported-disclosure-context'],
+    // Alignment is allowed. The unrelated attribution links still fail the tail check.
+    [label + footer, 'unsafe-disclosure-tail'],
     [plain + footer, 'unsafe-disclosure-tail'],
   ]) {
     const metrics = {}; assert.equal(classify('gdc', html, { metrics }), 'review'); assert.equal(metrics.reason, reason);
   }
+  assert.equal(classify('gdc', label + '<p>Short attribution</p>'), 'block');
   assert.equal(classify('gdc', plain + '<p>Short attribution</p>'), 'block');
 });
 test('incidental, hidden, code, quote, widget, nonterminal, and ancestor-tail examples fail open', () => {
@@ -119,17 +130,30 @@ test('partial site failure retains paths; changed and repeated inputs have deter
   const root = await fixture(t); const get = async u => { if (u.startsWith('https://daicollifiorentini.it')) return response([record(), { ...record('colli', '/historic-keep/'), date_gmt: '2020-01-01T00:00:00' }, record('colli', '/ambiguous/', '<p>ordinary editorial</p>')]); throw new Error('invented offline response'); };
   const report = await discover(root, { get, now: Date.parse('2026-10-02T12:00Z'), log: () => {} });
   assert.equal(report.gdc.status, 'failed'); assert.equal(report.colli.added, 1); assert.equal(report.colli.review.length, 2);
-  const state = await load(root); assert.deepEqual(state.sites.colli.additions, ['/invented-new/']);
+  const state = await load(root); assert.deepEqual(state.sites.colli.additions, expectedAdditions('colli', '/invented-new/'));
   await check(root); const before = await readFile(path.join(root, 'sponsored-article-cards.txt'));
   assert.equal((await discover(root, { get, now: Date.parse('2026-10-02T12:00Z'), log: () => {} })).colli.added, 0);
   assert.deepEqual(await readFile(path.join(root, 'sponsored-article-cards.txt')), before);
   await discover(root, { get: async () => { throw new Error('offline'); }, log: () => {} });
   assert.deepEqual(await readFile(path.join(root, 'sponsored-article-cards.txt')), before);
 });
+test('a second discovery keeps earlier additions after the first path leaves the feed', async t => {
+  const root = await fixture(t);
+  for (const slug of ['/invented-first/', '/invented-second/']) {
+    const report = await discover(root, { now: Date.parse('2026-10-03T12:00Z'), log: () => {}, get: async url => {
+      if (url.startsWith('https://daicollifiorentini.it/')) return response([record('colli', slug)]);
+      throw Error('invented offline');
+    } });
+    assert.equal(report.colli.added, 1);
+    await check(root);
+  }
+  assert.deepEqual((await load(root)).sites.colli.additions,
+    expectedAdditions('colli', '/invented-first/', '/invented-second/'));
+});
 test('a truncated overlap discards even plausible additions', async t => {
   const root = await fixture(t);
   await discover(root, { get: async () => response([record()], 100), now: Date.parse('2026-10-02T12:00Z'), log: () => {} });
-  assert.equal(await build(root), 0); assert.deepEqual((await load(root)).sites.colli.additions, []);
+  assert.equal(await build(root), 0); assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli'));
 });
 test('HTTP retries are bounded, denied/rate-limit responses are terminal, redirect and size fail closed', async () => {
   let calls = 0; let waits = 0;
@@ -137,6 +161,13 @@ test('HTTP retries are bounded, denied/rate-limit responses are terminal, redire
   await assert.rejects(client('https://example.invalid')); assert.equal(calls, 2); assert.equal(waits, 1);
   for (const status of [401,403,404,429]) { calls = 0; await assert.rejects(httpClient({ fetcher: async () => { calls++; return new Response('', { status }); } })('https://example.invalid')); assert.equal(calls, 1); }
   calls = 0; await assert.rejects(httpClient({ fetcher: async () => { calls++; return new Response('x'.repeat(4_000_001)); } })('https://example.invalid')); assert.equal(calls, 1);
+});
+test('only the first retry per publisher gets extra time without adding requests', async t => {
+  const deadlines = [];
+  t.mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return new AbortController().signal; });
+  const client = httpClient({ fetcher: async () => { throw Error('timeout'); }, wait: async () => {} });
+  for (const host of ['one', 'one', 'two']) await assert.rejects(client(`https://${host}.invalid/`), /timeout/);
+  assert.deepEqual(deadlines, [15000, 30000, 15000, 15000, 15000, 30000]);
 });
 test('real stalled response bodies respect request timeout and the global discovery deadline', async t => {
   let calls = 0;
@@ -153,10 +184,10 @@ test('hidden and template disclosure examples cannot become persistent additions
   for (const html of bodies) assert.equal(classify('gdc', html), 'review');
   const root = await fixture(t);
   const report = await discover(root, { now: Date.parse('2026-10-03T12:00Z'), log: () => {}, get: async u => { if (u.startsWith('https://www.gazzettinodelchianti.it')) return { text: rss(bodies[0]) }; throw Error('invented offline'); } });
-  assert.equal(report.gdc.added, 0); assert.equal(report.gdc.review.length, 1); assert.deepEqual((await load(root)).sites.gdc.additions, []);
+  assert.equal(report.gdc.added, 0); assert.equal(report.gdc.review.length, 1); assert.deepEqual((await load(root)).sites.gdc.additions, expectedAdditions('gdc'));
   assert.equal(classify('gdc', '<details open><p>CONTENUTO SPONSORIZZATO</p></details>'), 'review');
 });
-test('unsupported disclosure structure and any styled evidence remain review-only through the real worker', async t => {
+test('unsupported disclosure structure and unsafe styles remain review-only through the real worker', async t => {
   const label = '<p>CONTENUTO SPONSORIZZATO</p>';
   const bodies = [
     ...['display:none ! important', 'visibility:hidden ! important', 'display:/**/none', 'display:none !\tIMPORTANT', 'visibility:/**/hidden ! /**/important', 'opacity:0', 'display:block', 'color:black'].map(style => `<p style="${style}">CONTENUTO SPONSORIZZATO</p>`),
@@ -170,7 +201,7 @@ test('unsupported disclosure structure and any styled evidence remain review-onl
   const root = await fixture(t);
   const text = '<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>' + bodies.map((html, i) => `<item><link>https://www.gazzettinodelchianti.it/invented-hidden-${i}/</link><pubDate>Fri, 02 Oct 2026 10:00:00 GMT</pubDate><content:encoded><![CDATA[${html}]]></content:encoded></item>`).join('') + '<item><link>https://www.gazzettinodelchianti.it/invented-overlap-end/</link><pubDate>Fri, 25 Sep 2026 10:00:00 GMT</pubDate><content:encoded>Old editorial</content:encoded></item></channel></rss>';
   const report = await discover(root, { now: Date.parse('2026-10-03T12:00Z'), log: () => {}, get: async u => { if (u.startsWith('https://www.gazzettinodelchianti.it')) return { text }; throw Error('invented offline'); } });
-  assert.equal(report.gdc.status, 'complete'); assert.equal(report.gdc.added, 0); assert.equal(report.gdc.review.length, bodies.length + 1); assert.deepEqual((await load(root)).sites.gdc.additions, []);
+  assert.equal(report.gdc.status, 'complete'); assert.equal(report.gdc.added, 0); assert.equal(report.gdc.review.length, bodies.length + 1); assert.deepEqual((await load(root)).sites.gdc.additions, expectedAdditions('gdc'));
   assert.equal(classify('gdc', '<p>Editorial.</p><p><strong>CONTENUTO SPONSORIZZATO</strong></p>'), 'block');
 });
 test('48 realistic disclosure cases allow unrelated markup but retain strict label contexts', async t => {
@@ -259,7 +290,9 @@ test('ambiguous RSS date cannot create an addition and valid UTC cutoff boundari
   for (const [date, added, status] of [['10/02/2026', 0, 'failed'], ['Thu, 01 Oct 2026 23:59:59 GMT', 0, 'complete'], ['Fri, 02 Oct 2026 00:00:00 +0000', 1, 'complete']]) {
     const root = await fixture(t); const before = await readFile(path.join(root, 'article-cards/registries/gazzettinodelchianti.it.json'));
     const report = await discover(root, { now: Date.parse('2026-10-03T12:00Z'), log: () => {}, get: async u => { if (u.startsWith('https://www.gazzettinodelchianti.it')) return { text: rss('<p>CONTENUTO SPONSORIZZATO</p>').replace('Fri, 02 Oct 2026 10:00:00 GMT', date) }; throw Error('invented offline'); } });
-    assert.equal(report.gdc.status, status); assert.equal(report.gdc.added || 0, added); assert.equal((await load(root)).sites.gdc.additions.length, added);
+    assert.equal(report.gdc.status, status); assert.equal(report.gdc.added || 0, added);
+    const expected = added ? expectedAdditions('gdc', '/invented-safe/') : expectedAdditions('gdc');
+    assert.deepEqual((await load(root)).sites.gdc.additions, expected);
     if (!added) assert.deepEqual(await readFile(path.join(root, 'article-cards/registries/gazzettinodelchianti.it.json')), before);
   }
 });
@@ -283,7 +316,7 @@ test('global abort retains a previously complete site and discards an interrupte
     if (u.startsWith('https://www.gazzettinodelchianti.it')) return { text: rss('<p>CONTENUTO SPONSORIZZATO</p>') };
     controller.abort(Error('invented global deadline')); return response([record('quiantella', '/interrupted/', '<p>Informazione promozionale</p>')]);
   } });
-  assert.equal(report.gdc.added, 1); assert.equal(report.quiantella.status, 'failed'); assert.deepEqual((await load(root)).sites.quiantella.additions, []); await check(root);
+  assert.equal(report.gdc.added, 1); assert.equal(report.quiantella.status, 'failed'); assert.deepEqual((await load(root)).sites.quiantella.additions, expectedAdditions('quiantella')); await check(root);
 });
 test('Firenze discovery bounds its review-only archive without classifying section membership', async () => {
   const link = '<article class="thumb-info"><a href="/invented-editorial/">Editorial</a></article>';
@@ -317,7 +350,7 @@ test('overlength candidates do not poison otherwise valid generated registry', a
   const report = await discover(root, { now: Date.parse('2026-10-02T12:00Z'), log: () => {}, get: async u => { if (u.startsWith('https://daicollifiorentini.it')) return response([record('colli', long), record()]); throw Error('invented offline'); } });
   assert.equal(report.colli.invalidURLs, 1); assert.equal(report.colli.added, 1);
   const emitted = JSON.parse(await readFile(path.join(root, 'article-cards/registries/daicollifiorentini.it.json')));
-  assert.ok(emitted.paths.every(p => p.length <= 4096)); assert.deepEqual((await load(root)).sites.colli.additions, ['/invented-new/']);
+  assert.ok(emitted.paths.every(p => p.length <= 4096)); assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli', '/invented-new/'));
 });
 test('conflicting disclosure records and future or invalid publication dates stay visible', async t => {
   for (const date_gmt of ['2099-01-01T10:00:00', '2026-02-30T00:00:00', '2026-10-03T10:00:00']) await assert.rejects(collect('colli', { get: async () => response([{ ...record(), date_gmt }]), now: Date.parse('2026-10-03T12:00Z') }));
@@ -346,7 +379,8 @@ test('actual classifier worker is cancellable during parsing and recovers after 
 });
 
 // Shape observed on live Gazzettino del Chianti feed items (Nov 2026).
-const gdcLive = (link = 'https://www.gazzettinodelchianti.it/invented-live/', footer = `<p>L'articolo <a rel="nofollow" href="${link}">Invented title</a> proviene da <a rel="nofollow" href="https://www.gazzettinodelchianti.it">Gazzettino del Chianti</a>.</p>`) =>
+const publisher = 'Il Gazzettino del Chianti e delle colline fiorentine';
+const gdcLive = (link = 'https://www.gazzettinodelchianti.it/invented-live/', footer = `<p>L'articolo <a rel="nofollow" href="${link}">Invented &amp; hypothetical</a> proviene da <a rel="nofollow" href="https://www.gazzettinodelchianti.it">${publisher}</a>.</p>`) =>
   '<p>Il negozio immaginario apre domenica con una degustazione.</p><pre style="text-align: right;"><strong>(CONTENUTO SPONSORIZZATO)</strong></pre><p>©RIPRODUZIONE RISERVATA</p><p>&nbsp;</p>\n' + footer;
 test('live GDC shape: right-aligned PRE label plus feed footer is a block', async t => {
   assert.equal(classify('gdc', '<p>Text.</p><pre style="text-align: right;"><strong>(CONTENUTO SPONSORIZZATO)</strong></pre><p>©RIPRODUZIONE RISERVATA</p>'), 'block');
@@ -355,23 +389,101 @@ test('live GDC shape: right-aligned PRE label plus feed footer is a block', asyn
   assert.equal(classify('gdc', gdcLive()), 'review', 'footer alone still blocks the terminal rule');
   const root = await fixture(t);
   const report = await discover(root, { now: Date.parse('2026-10-03T12:00Z'), log: () => {}, get: async u => { if (u.startsWith('https://www.gazzettinodelchianti.it')) return { text: rss(gdcLive('https://www.gazzettinodelchianti.it/invented-safe/')) }; throw Error('invented offline'); } });
-  assert.equal(report.gdc.status, 'complete'); assert.equal(report.gdc.added, 1); assert.deepEqual((await load(root)).sites.gdc.additions, ['/invented-safe/']);
+  assert.equal(report.gdc.status, 'complete'); assert.equal(report.gdc.added, 1); assert.deepEqual((await load(root)).sites.gdc.additions, expectedAdditions('gdc', '/invented-safe/'));
 });
 test('feed footer is stripped only for the exact trailing self-link shape', () => {
   const link = 'https://www.gazzettinodelchianti.it/a/'; const origin = 'https://www.gazzettinodelchianti.it';
   const body = '<p>CONTENUTO SPONSORIZZATO</p>';
-  const ok = `<p>L'articolo <a href="${link}">A</a> proviene da <a href="${origin}">GdC</a>.</p>`;
-  assert.equal(stripFeedFooter(body + ok, { link, origin }), body);
+  const ok = `<p>L'articolo <a href="${link}">A</a> proviene da <a href="${origin}">${publisher}</a>.</p>`;
+  assert.equal(classify('gdc', body + ok, { link }), 'block');
+  assert.equal(classify('gdc', body + ok.replace('>A<', '>A &amp; &#8220;B&#8221;<'), { link }), 'block');
+  assert.equal(classify('gdc', body + ok, { link: origin + '/different/' }), 'review');
   for (const footer of [
-    `<p>L'articolo <a href="https://evil.invalid/">A</a> proviene da <a href="${origin}">GdC</a>.</p>`,
+    ok.replace(link, 'https://evil.invalid/'), ok.replace(publisher, 'Editorial note'),
+    ok.replace('proviene da', 'is discussed by'), ok.replace('>A<', '><em>A</em><'),
+    ok.replace('>A<', '>A<!-- note --><'), ok.replace('>A<', '><'), ok.replace('>.</p>', '>! More.</p>'),
+    ok.replace('href=', 'hidden href='), ok.replace('<p>', '<p class="x">'),
+    ok.replace(`href="${origin}"`, `href="${link}"`), ok.replace('>A<', '>' + 'a'.repeat(600) + '<'),
+    `<p>Editorial note about <a href="${link}">this wording</a> in the story.</p>`,
     `<p>Solo <a href="${origin}">home</a>.</p>`,
     `<p class="x">L'articolo <a href="${link}">A</a>.</p>`,
     `<p>L'articolo <a href="${link}" style="display:none">A</a>.</p>`,
     `<p>L'articolo <a href="${link}"><img src="x"></a>.</p>`,
     `<div>L'articolo <a href="${link}">A</a>.</div>`,
     `<p>L'articolo <a href="${link}">A</a> ${'lungo '.repeat(120)}</p>`,
-  ]) assert.equal(stripFeedFooter(body + footer, { link, origin }), body + footer, footer);
-  assert.equal(stripFeedFooter(body + ok + '<p>Editorial after.</p>', { link, origin }), body + ok + '<p>Editorial after.</p>');
+  ]) assert.equal(classify('gdc', body + footer, { link }), 'review', footer);
+  assert.equal(classify('gdc', body + ok + '<p>Editorial after.</p>', { link }), 'review');
+});
+
+test('only the exact GDC JPEG gallery and a truly empty WordPress spacer pass', async t => {
+  const worker = new DisclosureClassifier(); t.after(() => worker.close());
+  const link = 'https://www.gazzettinodelchianti.it/invented/';
+  const rule = '#tdi_3  .td-doubleSlider-2 .td-item1 { background: url(https://www.gazzettinodelchianti.it/wp-content/uploads/2026/12/example-1.jpg) 0 0 no-repeat; }';
+  const style = `<style type="text/css">\n${rule}\n${rule.replace('item1', 'item2').replace('.jpg', '.jpeg')}\n</style>`;
+  const spacer = '<p class="wp-block-paragraph"></p>';
+  const short = gdcLive(link).replace('<p>&nbsp;</p>', spacer);
+  for (const html of [short, style + gdcLive(link), style + short]) {
+    assert.equal((await worker.classify('gdc', html, { link })).decision, 'block');
+  }
+  for (const bad of [style.replace('text/css', 'x/css'), style.replace('td-item1', 'td-item1, pre'),
+    style.replace('background:', 'display:none; background:'), style.replace('www.', 'cdn.'),
+    style.replace('.jpg', '.svg'), style.replace('.jpg', '.jpg?query'), style.replace('.jpg', '\\29.jpg'),
+    style.replace('0 0', '/* comment */0 0'), style.replace('</style>', 'pre{opacity:0}</style>'),
+    `<style type="text/css">${rule.repeat(33)}</style>`, style + '<script>void 0</script>']) {
+    assert.equal((await worker.classify('gdc', bad + short, { link })).reason, 'document-active-content');
+  }
+  for (const other of [spacer.replace('></p>', '>text</p>'), spacer.replace('class', 'hidden class'),
+    spacer.replace('></p>', '><img></p>'), spacer.replace('paragraph', 'paragraph another')]) {
+    assert.equal(classify('gdc', short.replace(spacer, other), { link }), 'review');
+  }
+  assert.equal(classify('colli', style + '<p>Articolo ADV</p>'), 'review');
+  assert.equal(classify('quiantella', '<p style="text-align: right;">Informazione promozionale</p>'), 'review');
+});
+
+test('GDC compares original records before interpreting the feed attribution', async t => {
+  const root = await fixture(t);
+  const link = 'https://www.gazzettinodelchianti.it/invented-safe/';
+  let page = 0;
+  const report = await discover(root, { now: Date.parse('2026-10-03T12:00Z'), log: () => {}, get: async u => {
+    if (!u.startsWith('https://www.gazzettinodelchianti.it/')) throw Error('invented offline');
+    return { text: rss(gdcLive(link).replace('Invented', 'Title ' + ++page)) };
+  } });
+  assert.equal(report.gdc.added, 0);
+  assert.deepEqual(report.gdc.review, [{ path: '/invented-safe/', reason: 'conflicting-records' }]);
+});
+
+test('Colli disclosure must be a separate label in the first Elementor post heading', async t => {
+  const worker = new DisclosureClassifier(); t.after(() => worker.close());
+  const prefix = '<div data-elementor-type="wp-post" data-elementor-id="123" class="elementor elementor-123" data-elementor-post-type="post">' +
+    '<div class="elementor-element elementor-element-ab1234 e-flex e-con-boxed e-con e-parent" data-id="ab1234" data-element_type="container" data-core-v316-plus="true">' +
+    '<div class="e-con-inner"><div class="elementor-element elementor-element-cafe123 elementor-widget elementor-widget-text-editor" data-id="cafe123" data-element_type="widget" data-widget_type="text-editor.default">' +
+    '<div class="elementor-widget-container">';
+  const label = '<span class="Apple-converted-space"><i style="color: #000000;">&nbsp;</i><span style="color: #000000;"><span style="caret-color: #000000;"><i>Contenuto</i></span></span><i style="color: #000000;">&nbsp;Adv.</i></span>';
+  const intro = `<h5 style="text-align: center;"><i>Invented opening.</i>${label}</h5>`;
+  const html = prefix + intro + '<p>Ordinary article body.</p></div></div></div></div></div>';
+  assert.equal((await worker.classify('colli', html)).decision, 'block');
+  for (const bad of [intro, '<p>Earlier text.</p>' + html, html.replace('wp-post', 'wp-page'),
+    html.replace('e-con-inner', 'e-con-inner hidden'), html.replace('widget-container"', 'widget-container" hidden'),
+    html.replace('Contenuto', 'About Contenuto'), html.replace(label, ' Contenuto Adv.'),
+    html.replace('Adv.', 'Adv. More text'), html.replace('Adv.', 'Adv'), html.replace('caret-color', 'visibility'),
+    html.replace('text-align: center;', 'opacity: 0;'), html.replace('</h5>', ' more</h5>'),
+    html.replace('<h5', '<style>h5{display:none}</style><h5'), html + '<iframe></iframe>',
+    html + '<img onerror="hide()">', html.replace('<h5', '<blockquote><h5').replace('</h5>', '</h5></blockquote>')]) {
+    assert.equal((await worker.classify('colli', bad)).decision, 'review');
+  }
+  assert.equal(classify('gdc', html), 'review');
+  assert.equal(classify('quiantella', html), 'review');
+});
+
+test('worker startup has its own deadline and recovers after a cold-start failure', async t => {
+  const pool = new DisclosureClassifier({ startupMs: 1 }); t.after(() => pool.close());
+  const label = '<p>CONTENUTO SPONSORIZZATO</p>';
+  assert.equal((await pool.classify('gdc', label)).reason, 'classification-startup-time-limit');
+  pool.startupMs = 10_000;
+  assert.equal((await pool.classify('gdc', label)).decision, 'block');
+  const ready = pool.worker;
+  assert.equal((await pool.classify('gdc', label)).decision, 'block');
+  assert.equal(pool.worker, ready);
 });
 
 test('HTML served as 200 to a JSON request is named and retried once', async () => {

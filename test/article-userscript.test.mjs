@@ -218,6 +218,84 @@ test('formatted and rearranged Firenze search fragments remain unsupported and v
   x.w.document.querySelector('section').append(p); await x.flush(); assert.equal(x.w.document.querySelectorAll(mark).length, 0);
   h.innerHTML += '<span><a href="/editorial/">Neighbor</a></span>'; await x.flush(); assert.equal(x.w.document.querySelectorAll(mark).length, 0);
 });
+test('GDC rechecks exact section badges, title changes and other navigation in every listing', async t => {
+  const p = '/example/invented-sponsored/';
+  const category = 'https://www.gazzettinodelchianti.it/categoria/example/';
+  const slide = `<div class="td_module_slide td-cpt-post"><div class="td-slide-meta"><h3 class="td-module-title"><a href="${p}">Title</a></h3></div></div>`;
+  for (const [scope, html] of [
+    ['home', card(p)], ['home', slide], ['search', card(p, 'tdb_module_loop td_module_wrap td-cpt-post')],
+    ['single', `<aside class="vc_widget_sidebar">${slide}</aside>`],
+    ['single', `<div class="tdb-single-related-posts">${card(p, 'tdb_module_related td_module_wrap')}</div>`],
+  ]) {
+    const x = await setup(t, `<body class="${scope}">${html}</body>`);
+    x.api.replaceRegistry({ snapshot: 'c'.repeat(64) }, new Set([p, blocked])); await x.flush();
+    const doc = x.w.document;
+    const c = doc.querySelector(mark); assert.ok(c);
+    const title = c.querySelector('h3 a');
+    const isSlide = c.matches('.td_module_slide');
+    const slot = doc.createElement(isSlide ? 'span' : 'div');
+    const position = isSlide ? 'slide-meta-cat' : 'td-image-container';
+    const badge = doc.createElement('a');
+    if (!isSlide) badge.className = 'td-post-category';
+    slot.className = position; badge.href = category; slot.append(badge);
+    c.querySelector('.td-slide-meta,.td-module-container').prepend(slot);
+    const hidden = async expected => { await x.flush(); assert.equal(c.matches(mark), expected, scope + ' ' + c.className); };
+    await hidden(true);
+    for (const url of [category + '?utm_source=fake', category + '#fragment', category.replace('example/', 'another/'),
+      category.replace('www.', 'other.'), '/categoria/example/', blocked, '/editorial/']) {
+      badge.setAttribute('href', url); await hidden(false); badge.href = category; await hidden(true);
+    }
+    slot.className = 'unrelated'; await hidden(false); slot.className = position; await hidden(true);
+    slot.append(badge.cloneNode()); await hidden(false); slot.lastChild.remove(); await hidden(true);
+    const extra = doc.createElement('a'); extra.href = '/editorial/'; c.append(extra); await hidden(false);
+    extra.remove(); await hidden(true); title.href = '/editorial/'; await hidden(false); title.href = p; await hidden(true);
+    if (c.matches('.td_module_flex')) {
+      slot.className = 'td-editor-date'; c.querySelector('.td-module-meta-info').append(slot);
+      await hidden(true); badge.className = 'author'; await hidden(false);
+    }
+  }
+});
+test('QuiAntella accepts only the verified listing byline and keeps posts accessible', async t => {
+  const front = (await readFile(new URL('./fixtures/article-qa-front.html', import.meta.url), 'utf8')).replaceAll('PATH', blocked);
+  const x = await setup(t, `<body class="home page page-id-29399">${front}</body>`, 'quiantella.it');
+  const doc = x.w.document;
+  const c = doc.querySelector('#target'); const shell = doc.querySelector('.entry-single');
+  const byline = c.querySelector('[rel="author"]');
+  const hidden = async expected => { await x.flush(); assert.equal(c.matches(mark), expected); };
+  await hidden(true);
+  for (const [el, attribute, value] of [[doc.querySelector('main'), 'id', 'unrelated'], [doc.body, 'class', 'home page page-id-29399 single'],
+    [shell, 'class', shell.className + ' type-post'], [c.parentElement, 'class', c.parentElement.className + ' entry-content'],
+    [byline, 'rel', 'alternate'], [byline, 'href', 'https://www.quiantella.it/author/unverified/']]) {
+    const old = el.getAttribute(attribute); el.setAttribute(attribute, value); await hidden(false);
+    el.setAttribute(attribute, old); await hidden(true);
+  }
+  const search = c.outerHTML.replace('entry-grid', 'entry-archive').replaceAll('h3', 'h2');
+  const y = await setup(t, `<body class="search">${search}<div class="entry-content">${search}</div></body>`, 'quiantella.it');
+  assert.equal(y.w.document.querySelectorAll(mark).length, 1);
+  assert.ok(!y.w.document.querySelector('.entry-content ' + mark));
+});
+test('only the exact static Colli page shell permits a UAEL listing inside entry-content', async t => {
+  const front = await readFile(new URL('./fixtures/article-colli-front.html', import.meta.url), 'utf8');
+  const x = await setup(t, `<body class="home page page-id-862">${front.replaceAll('PATH', blocked)}</body>`, 'daicollifiorentini.it');
+  const doc = x.w.document;
+  const c = doc.querySelector('#target'); const shell = doc.querySelector('#post-862');
+  const thumb = c.querySelector('.uael-post__thumbnail > a'); const term = c.querySelector('.uael-listing__terms-link');
+  const byline = c.querySelector('[rel="author"]');
+  const hidden = async expected => { await x.flush(); assert.equal(c.matches(mark), expected); };
+  await hidden(true);
+  for (const [el, attribute, value] of [[shell, 'id', 'post-999'], [doc.body, 'class', 'home page page-id-862 single'],
+    [shell, 'class', shell.className + ' type-post'], [c.parentElement, 'class', c.parentElement.className + ' entry-content'],
+    [c.parentElement, 'class', 'another-widget'], [thumb, 'href', '/different/'], [term, 'class', 'author'],
+    [term, 'href', 'https://daicollifiorentini.it/category/unknown/'], [term, 'href', 'https://foreign.invalid/category/sport/'],
+    [byline, 'rel', 'alternate'], [byline, 'href', 'https://daicollifiorentini.it/author/unverified/'],
+    [byline, 'href', 'https://daicollifiorentini.it/category/attualita/']]) {
+    const old = el.getAttribute(attribute); el.setAttribute(attribute, value); await hidden(false);
+    el.setAttribute(attribute, old); await hidden(true);
+  }
+  const author = doc.createElement('a'); author.href = '/author/unverified/'; c.append(author); await hidden(false);
+  author.remove(); await hidden(true);
+  thumb.remove(); await hidden(false);
+});
 test('mixed title, deeply nested editorial links and nested body containers restore whole cards', async t => {
   const x = await setup(t, '<body class="home">' + card() + card('/editorial/') + '</body>');
   const c = x.w.document.body.firstElementChild; const h = c.querySelector('h3');

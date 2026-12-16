@@ -34,6 +34,11 @@ Overlength candidates are skipped/count-reported; capacity-limited candidates
 stay visible in review. Existing approved entries are never truncated to fit.
 Unchanged content produces identical bytes and no commit.
 
+The [December 15 recovery](reviews/2026-12-15-recovery.md) added 54 GDC paths
+and one Colli path to the additive state. All 1,868 baseline paths are intact.
+After a subscription or userscript and registry refresh, these entries apply
+to older articles when their cards appear again on supported listings.
+
 ## Native subscription and supported layouts
 
 `sponsored-article-cards.txt` remains a generated compatibility alias, with its
@@ -53,9 +58,23 @@ ExtendedCss rule is a negative test control and is never emitted.
 | Colli | Home UAEL overlays, full-search Elementor cards | No inferred inline/body placements |
 | Firenze | Wrapped caption cards, linked hero cards, image-only links inside aside/sidebar | Wrapperless search heading/summary/URL/divider rows stay visible |
 
-Each wrapped card needs an expected title/overlay link. All of its navigation
-links must identify one approved exact path; a second article, category link,
-query string, unsupported URL spelling, or nested card makes the rule fail open.
+Each wrapped card needs an expected title or overlay link. All article links
+must identify one approved exact path. A second article, unknown destination,
+query string, unsupported URL spelling or nested card keeps the card visible.
+Both clients recognize narrow exceptions for publisher metadata.
+
+- On GDC, the image, flex date or slide badge must point to the exact canonical
+  `/categoria/section/` corresponding to the article's `/section/slug/`.
+- QuiAntella grids and search cards permit the verified author link only in
+  the Genesis byline slot with `rel="author"`. The grid on static page 29399
+  is inside a page-level `entry-content` wrapper. Only that specific wrapper
+  is exempt. A separate or nested article body still prevents hiding.
+- On the static Colli homepage, Astra wraps Elementor in two classes also used
+  for post bodies. Only the page 862 shell around the UAEL widget is exempt.
+  The overlay and thumbnail must agree. Only verified category links and
+  `rel="author"` bylines in their expected slots can point elsewhere. Other
+  destinations and any additional article body still prevent hiding.
+
 Native rules support root-relative URLs and the site's canonical HTTPS origin.
 Foreign/directory base URLs disable matching. Protected article-body classes on,
 around, or inside a candidate also prevent hiding. The outer Firenze links must
@@ -65,7 +84,7 @@ reevaluated by the browser when hrefs, base URLs, classes or the DOM change.
 Paths are grouped in batches of 32 to factor repeated layout checks. Each layout keeps its concrete card class as a browser indexing anchor. Each group's
 negative guards still require one shared path identity; combining all paths into
 one permissive negative guard would incorrectly hide mixed-article wrappers.
-The approved 1,868 paths produce 292 native rules, around 5.18 MB. Encoding is tested
+The December recovery has 1,923 paths and 307 native rules, around 6.1 MB. Encoding is tested
 through applied full stylesheets, including two different registered paths in one
 card. All approved registry entries and explicit personal decisions remain intact.
 
@@ -109,8 +128,10 @@ Discovery is bounded and sequential:
 The seven-day overlap is a bounded recent window, not an exhaustive backlog or
 modified-article guarantee. Longer outages, prolific feeds, reordered feeds,
 older changed RSS stories and page-layout changes can leave coverage gaps. A
-truncated overlap never contributes additions. Each response is limited to 4 MB
-and 15 seconds; transient failures get one retry. Authentication, forbidden,
+truncated overlap never contributes additions. Responses are limited to 4 MB.
+Requests get 15 seconds and one retry for transient failures. The first retry
+per site can take 30 seconds. An HTML response from a JSON endpoint gets one
+retry and a short error description if it persists. Authentication, forbidden,
 missing and rate-limited responses are terminal. Redirects are rejected.
 
 Automatic additions require a verified publication timestamp strictly after the
@@ -121,23 +142,38 @@ They also require an approved article-local disclosure form. GDC accepts `CONTEN
 SPONSORIZZATO`; QA accepts `Informazione promozionale`; Colli accepts `Articolo
 ADV`, `Contenuto adv`, and `#adv`. Standalone labels and terminal BR labels are
 checked only in supported plain prose/formatting tags. A short standalone PRE
-label remains allowed for the recovered legacy structure. Every candidate must
-have under 600 normalized following characters through all ancestors to the body
-root; unsupported following structures also hold it for review. Vocabulary such
+label remains allowed for the recovered legacy structure. These closing labels
+must have under 600 normalized following characters through all ancestors to the
+body root. Unsupported following structures also hold them for review. Vocabulary such
 as `INFORMAZIONE PUBBLICITARIA` remains review-only until separately approved.
+
+`tools/article-publisher-markup.mjs` checks the additional reviewed formats.
+
+- GDC permits one horizontal `text-align` declaration, a truly empty
+  `p.wp-block-paragraph` spacer and a bounded gallery stylesheet limited to
+  first-party JPEG backgrounds on the known slider items. The worker removes
+  only the final WordPress attribution containing the exact item link, fixed
+  wording, publisher name and canonical root link. A short self-link is
+  insufficient. Conflict checks compare the original unmodified records.
+- Colli can also end its opening H5 with a separate `Contenuto Adv.` span.
+  The first post widget, formatting, label and following paragraph must match
+  the reviewed structure. Only the exact digest of the reviewed Elementor
+  drop-cap defaults is accepted there. A different stylesheet, hidden wrapper
+  or a mention in ordinary prose stays in review.
 
 Ordinary markup before a separate clean disclosure no longer vetoes the body:
 links, images/figures, headings, lists and unrelated paragraph attributes are
-allowed. The disclosure's own subtree and ancestor chain must still contain only
-supported attribute-free prose/formatting. This keeps hidden/style attributes,
+allowed. Outside the documented exceptions, the disclosure's own subtree and
+ancestors must contain only supported attribute-free prose and formatting.
+This keeps hidden or unsupported style attributes,
 `popover`, unknown classes, quotes, code, templates and media/fallback contexts
 from supplying evidence. An ordinary link earlier in the same candidate BR
 paragraph remains outside this narrow evidence contract. Unsupported following
 content also remains review-only, even when its text is short.
 
-A bounded whole-fragment scan still holds document-active content for review:
-style/script/link elements, embedded browsing contexts (iframe/object/embed), or
-case-insensitive event-handler attributes anywhere in the body. This catches a
+A bounded whole-fragment scan still holds unknown styles, script or link
+elements, embedded browsing contexts (iframe/object/embed) and case-insensitive
+event-handler attributes anywhere in the body for review. This catches a
 preceding stylesheet that hides a later plain label; ignoring only the stylesheet's
 text would be insufficient. No script or style is executed to classify an article.
 
@@ -163,8 +199,9 @@ strict GMT/calendar/order and future-time validation.
 
 Disclosure analysis computes bounded text and following-text summaries in linear
 work, with a 50,000-node/128-depth ceiling and a 250 ms cooperative CPU target.
-The daily collector uses one reusable worker with a one-second parent timeout
-per record; the parent can terminate synchronous parsing on a global abort.
+The daily collector gives its reusable worker up to ten seconds to load the
+parser. Once ready, the worker gets one second per record. The parent can
+terminate synchronous parsing on a global abort.
 Work-limit, parse-error and worker-failure candidates remain visible for review.
 No worker or runtime classification runs in the browsing userscript.
 
@@ -179,6 +216,12 @@ After safely reconciling complete sites, the publisher marks partial discovery
 with exit status 2 and a job summary. A repeated partial run remains a byte-stable
 no-op. This keeps failures visible without indefinitely blocking unrelated sites.
 
+The daily job summary shows counts by site. A warning on an otherwise successful
+run flags invalid URLs, recent unresolved GDC sponsorship-search results, held
+labels or processing errors. Check the paths and reasons in the log. A warning
+does not establish that a story is sponsored. Ordinary unlabeled WordPress
+stories, older records and routine Firenze reviews do not trigger this warning.
+
 Disclosure holds now report the evidence condition instead of calling every
 recent non-blocked article `ambiguous-disclosure`:
 
@@ -186,12 +229,10 @@ recent non-blocked article `ambiguous-disclosure`:
 | --- | --- |
 | `no-supported-disclosure` | No standalone or terminal-BR approved label in a supported candidate element; this does not certify editorial status or absence of payment |
 | `document-active-content` | The whole-fragment active-element/event-handler veto fired, whether or not a disclosure is also present |
-| `unsupported-disclosure-context` | A candidate label matched but its subtree or ancestor context failed the existing plain, attribute-free contract |
+| `unsupported-disclosure-context` | A label matched but its subtree or ancestor context failed the supported formatting checks |
 | `unsafe-disclosure-tail` | A candidate label passed its own context checks but following content was too long or structurally unsupported |
 
-The bounded parser, early active-content veto, worker failures/work limits,
-timestamp cutoff, conflicts, and publication gates are unchanged. Diagnostics
-identify one encountered blocker, not every possible blocker. A later independently
+Diagnostics identify one encountered blocker. A later independently
 valid label still qualifies under the same rules. Missing/unsupported bodies and
 sites report `unreadable-content`/`unsupported-disclosure-site`; parse exceptions
 continue to report `unreadable-content`. Reports still contain only path and reason,
@@ -199,10 +240,10 @@ not copied bodies or a permanent editorial allowlist. See the
 [October 8 queue review](reviews/2026-10-08-disclosures.md) for all 77 candidates
 and the separate recommendations based on publisher disclosures.
 
-The maximum 17 requests, each with two 15-second attempts and a one-second retry
-delay, require at most 527 seconds of request time. Discovery also has a global
-540-second abort deadline, including response-body reads; its child process has
-a 600-second allowance. The separate 60-minute workflow job allowance leaves room for three discovery
+The 17 sequential requests allow up to 527 seconds for two 15-second attempts
+and a one-second delay each. One longer retry per publisher adds at most 60
+seconds. Discovery has a global 600-second abort deadline including body reads.
+Its child process has a 660-second allowance. The 60-minute workflow job allows three discovery
 children plus normal verification and transport work; pathological repeated
 install/transport stalls can still exhaust it. Git/install/test subprocesses retain their
 120-second timeouts. Job scheduling and cancellation remain GitHub-controlled.
@@ -264,9 +305,9 @@ and first adopt the verified shared cache. Without locks a randomized GM-storage
 lease is best effort, not atomic across isolated tabs; duplicate requests remain possible.
 
 Only a supported single-container card is eligible. Its selected title must
-have exactly one anchor, and every navigable link inside the card (at most 16)
-must resolve to the same article path. Cards with category, author, unrelated or
-ambiguous links remain visible, even when their title is sponsored. Nested card
+have exactly one anchor. Apart from the verified metadata above, every navigable
+link inside the card (at most 16) must resolve to the same article path.
+Unrecognized category or author links keep cards visible. Nested card
 containers and protected body content also keep the outer container visible.
 Firenze wrapperless search rows are unsupported in all layouts: headings,
 summaries, URL paragraphs and dividers always stay visible, including reordered
@@ -276,9 +317,9 @@ anchors remain supported when their identity is unambiguous.
 Mutation callbacks enqueue work. Tree walking is limited to 100 nodes and an
 approximately 3 ms cooperative budget per slice. A single browser operation is
 not preemptible. The queue caps at 1,024 jobs; overflow coalesces into one bounded
-rescan. Ordinary insertions and href changes stay local. Relevant scope-class
-changes and additions/removals of QA's `jp-relatedposts` ID rewalk descendants;
-unrelated ID changes stay local. Ancestor lookup includes deeply nested edits so
+rescan. Ordinary insertions and href or rel changes stay local. Changes to
+relevant scope classes, QA's `jp-relatedposts` or `genesis-content` IDs or Colli's `post-862` ID
+rewalk descendants. Unrelated ID changes stay local. Ancestor lookup includes deeply nested edits so
 an already hidden card cannot be stranded by a fixed lookup-depth cutoff.
 Owned markers restore on recycled cards, clones, body-scope changes, registry
 changes and back/forward lifecycle events. Hidden tabs pause DOM work and abort
@@ -303,7 +344,7 @@ The tests use invented content, synthetic public-API/RSS responses, local bare
 Git remotes and JSDOM. The browser test uses locally injected invented markup,
 headless Chromium and pinned official `@adguard/extended-css` 2.2.1. It applies a
 preserved unsafe legacy rule to demonstrate href/base staleness, then applies the
-complete native stylesheet for each site across 13 supported layout shapes.
+complete native stylesheet for each site across 15 supported layout shapes.
 Computed display is checked through href/base changes, query URLs, mixed links,
 nested cards, body protection, class/page-scope changes, reordering and lazy
 insertion. Wrapperless Firenze search rows remain visible. A full GDC stylesheet
@@ -319,10 +360,7 @@ Separate reproducible client checks use the official uBO parser at commit
 AdGuard's exact expected per-domain selectors with no generic/ExtendedCss rules.
 These checks do not amount to installing a complete browser extension.
 
-There is no live article-body, Android-device, userscript-manager, installed
-extension or production workflow verification. The rejected real-body fixtures
-were neither retried nor repackaged. New DOM placements have synthetic proof only.
-Browser measurements do not establish mobile performance or paint timing. Reduced
-layout/client coverage, wrapperless-row exclusion and strict discovery evidence
-requirements are documented limits; all 1,868 approved paths and pending decisions
-remain intact.
+The [December 15 review](reviews/2026-12-15-recovery.md) describes the separate
+publisher replay and its limits. Browser measurements do not establish Android
+compatibility, installed extension behavior, userscript-manager behavior, mobile
+performance or paint timing. Only invented markup is stored in the test fixtures.

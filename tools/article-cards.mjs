@@ -6,8 +6,7 @@ import { parseHTML } from 'linkedom';
 import { DisclosureClassifier } from './article-classifier.mjs';
 import { parseRSS } from './article-rss.mjs';
 import { nativeRules } from './article-native-css.mjs';
-import { stripFeedFooter } from './article-disclosure.mjs';
-export { classify, stripFeedFooter } from './article-disclosure.mjs';
+export { classify } from './article-disclosure.mjs';
 
 export const SITES = {
   gdc: 'https://www.gazzettinodelchianti.it',
@@ -22,9 +21,10 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const host = site => new URL(SITES[site]).hostname.replace(/^www\./, '');
 export const CLASSIFICATION_CUTOFF = '2026-10-01T23:59:59Z';
 const cutoff = Date.parse(CLASSIFICATION_CUTOFF);
-// 17 sequential requests, each two 15s attempts plus a 1s retry wait.
-export const DISCOVERY_BUDGET_MS = 540_000;
-export const DISCOVERY_PROCESS_MS = 600_000;
+// At most 17 × (15 + 1 + 15) seconds plus one extra 15s per publisher
+// on its first retry. Keep the whole job bounded even on stalled bodies.
+export const DISCOVERY_BUDGET_MS = 600_000;
+export const DISCOVERY_PROCESS_MS = 660_000;
 export const MAX_PATH_LENGTH = 4096;
 export const MAX_REGISTRY_LENGTH = 2_000_000;
 export function exactPath(site, input) {
@@ -72,6 +72,8 @@ export async function outputs(root, state) {
   const lines = ['! Title: fucksponsors', '! Version: pending', '! Description: Articoli sponsorizzati e promozionali', '! Expires: 1 day', '! RAW: https://raw.githubusercontent.com/JunjoSick/filtershosting/main/fucksponsors.txt', '! Requires native :has(): modern uBO or AdGuard. See docs/article-cards.md for client limits.', '! No procedural fallback rules or network blocking. Do not use with older ExtendedCss-only clients.', '! Exact canonical/root-relative hrefs only; mixed-link cards and wrapperless Firenze search rows stay visible.'];
   for (const [site, origin] of Object.entries(SITES)) {
     const r = registries[host(site)];
+    if (site === 'gdc') lines.push('! GDC permits the matching section badge only in its image, date or slide slot.');
+    if (site === 'quiantella' || site === 'colli') lines.push('! Verified homepage listing widgets and exact metadata links only. Article bodies stay accessible.');
     lines.push(`! ${r.host}: ${r.paths.length} registered paths; snapshot ${r.snapshot}`, ...nativeRules(site, origin, r.paths));
   }
   lines[1] = '! Version: ' + hash([...lines.slice(0, 1), ...lines.slice(2)].join('\n') + '\n').slice(0, 16);
@@ -132,7 +134,9 @@ export async function collect(site, { get, now = Date.now(), signal }) {
           const { published } = item;
           if (!Number.isFinite(published) || published > now + 300000) throw new Error('Missing RSS date/body');
           oldest = Math.min(oldest, published);
-          records.push({ ...item, html: stripFeedFooter(item.html, { link: item.url, origin: SITES.gdc }) });
+          // Compare unmodified bodies for conflicts. Only the bounded worker
+          // may interpret the publisher's article-specific attribution.
+          records.push(item);
         }
         if (oldest < now - 7 * 86400000 || items.length < 10) { ended = true; break; }
       }
@@ -166,11 +170,15 @@ export function describeNonJSON(text, headers) {
   return `Non-JSON response (${type}${title ? `, title "${title}"` : ''})`;
 }
 export function httpClient({ fetcher = fetch, wait = ms => new Promise(r => setTimeout(r, ms)), signal, requestTimeoutMs = 15000 } = {}) {
+  const extended = new Set();
   return async (url, { json = false } = {}) => {
+    const origin = new URL(url).origin;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         signal?.throwIfAborted();
-        const requestSignal = AbortSignal.any([AbortSignal.timeout(requestTimeoutMs), ...(signal ? [signal] : [])]);
+        const extra = attempt === 1 && !extended.has(origin);
+        if (extra) extended.add(origin);
+        const requestSignal = AbortSignal.any([AbortSignal.timeout(requestTimeoutMs * (extra ? 2 : 1)), ...(signal ? [signal] : [])]);
         const response = await fetcher(url, { redirect: 'error', credentials: 'omit', signal: requestSignal, headers: { 'User-Agent': 'filtershosting-article-cards/1.0 (bounded daily discovery)' } });
         if ([401,403,404,429].includes(response.status)) throw Object.assign(new Error(`HTTP ${response.status}`), { terminal: true });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -212,7 +220,7 @@ export async function discover(root, { get, now = Date.now(), log = console.log,
         if (existing.has(p)) continue;
         if (site === 'gdc' && p === '/pubblicita-sul-gazzettino-del-chianti-e-delle-colline-fiorentine/') continue;
         if (conflicts.has(p)) { review.push({ path: p, reason: 'conflicting-records' }); continue; }
-        const decision = !batch.reviewOnly && r.published > cutoff ? await classifier.classify(site, r.html, { signal }) : { decision: 'review' };
+        const decision = !batch.reviewOnly && r.published > cutoff ? await classifier.classify(site, r.html, { signal, link: SITES[site] + p }) : { decision: 'review' };
         if (decision.decision === 'block') {
           const delta = JSON.stringify(p).length + 1;
           if (registryCount >= 50000 || registryLength + delta > MAX_REGISTRY_LENGTH) review.push({ path: p, reason: 'registry-capacity-limit' });

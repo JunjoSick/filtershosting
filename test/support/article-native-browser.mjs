@@ -17,12 +17,14 @@ const fixtures = {
     fixture('gdc-related', 'single', `<section class="tdb-single-related-posts"><div id="target" class="tdb_module_related td_module_wrap">${meta}</div></section>`),
   ],
   quiantella: [
+    fixture('qa-front', 'home page page-id-29399', await readFile(new URL('../fixtures/article-qa-front.html', import.meta.url), 'utf8')),
     fixture('qa-home', 'home', '<article id="target" class="entry entry-grid type-post"><div class="entry-wrap"><h3 class="entry-title"><a class="entry-title-link" href="PATH">Invented title</a></h3></div></article>'),
     fixture('qa-search', 'search', '<article id="target" class="entry entry-archive type-post"><div class="entry-wrap"><h2 class="entry-title"><a class="entry-title-link" href="PATH">Invented title</a></h2></div></article>'),
     fixture('qa-related', 'single', '<section id="jp-relatedposts"><div class="jp-relatedposts-items"><div id="target" class="jp-relatedposts-post"><h4 class="jp-relatedposts-post-title"><a class="jp-relatedposts-post-a" href="PATH">Invented title</a></h4></div></div></section>'),
   ],
   colli: [
     fixture('colli-home', 'home', '<div id="target" class="uael-post-wrapper"><a class="uael-post__complete-box-overlay" href="PATH">Invented title</a></div>'),
+    fixture('colli-front', 'home page page-id-862', await readFile(new URL('../fixtures/article-colli-front.html', import.meta.url), 'utf8')),
     fixture('colli-search', 'search-results', `<article id="target" class="elementor-post"><h3 class="elementor-post__title">${link}</h3></article>`),
   ],
   firenze: [
@@ -50,7 +52,7 @@ export async function testNativeStyles({ send, evaluate, frame, text, root }) {
         const start=performance.now(),style=document.createElement('style');style.textContent=${JSON.stringify(sheet)};document.head.append(style);
         const target=document.querySelector('#target'),listing=document.querySelector('#listing');
         const visible=n=>getComputedStyle(n).display!=='none';
-        const links=target.matches('a')?[target]:Array.from(target.querySelectorAll('a[href]'));
+        const links=target.matches('a')?[target]:Array.from(target.querySelectorAll('a[href]:not(.uael-listing__terms-link,[rel="author"])'));
         const states={initial:visible(target)};const initialMs=performance.now()-start;
         const originals=links.map(a=>a.getAttribute('href'));
         links.forEach(a=>a.setAttribute('href','/invented-editorial/'));states.href=visible(target);
@@ -62,6 +64,55 @@ export async function testNativeStyles({ send, evaluate, frame, text, root }) {
         document.querySelector('base').href=${JSON.stringify(origin + '/')};states.baseRestore=visible(target);
         const mixed=document.createElement('span');mixed.innerHTML='<a href="/invented-editorial/">Editorial neighbor</a>';target.append(mixed);states.mixed=visible(target);mixed.remove();states.mixedRestore=visible(target);
         const other=document.createElement('a');other.href=${JSON.stringify(paths[1])};other.textContent='Another registered article';target.append(other);states.mixedRegistered=visible(target);other.remove();
+        if (${site === 'gdc'}) {
+          const slide=target.querySelector('.td-slide-meta');
+          const slot=document.createElement(slide?'span':'div');
+          slot.className=slide?'slide-meta-cat':'td-image-container';
+          const badge=document.createElement('a');
+          if(!slide)badge.className='td-post-category';
+          const url=${JSON.stringify(origin + '/categoria/' + paths[0].split('/')[1] + '/')};
+          badge.href=url;slot.append(badge);
+          (slide||target.querySelector('.td-module-container')).prepend(slot);
+          states.badge=visible(target);
+          badge.href=url+'?r=1';states.badgeQuery=visible(target);
+          badge.href=${JSON.stringify(origin + '/categoria/unrelated/')};states.badgeWrongSection=visible(target);
+          badge.href='https://editorial.invalid/categoria/section/';states.badgeForeign=visible(target);
+          badge.href=${JSON.stringify(paths[1])};states.badgeArticle=visible(target);
+          badge.href=url;slot.className='unrelated';states.badgeWrongSlot=visible(target);
+          slot.className=slide?'slide-meta-cat':'td-image-container';states.badgeRestored=visible(target);
+          slot.append(badge.cloneNode());states.badgeDuplicate=visible(target);slot.lastChild.remove();
+          const neighbor=document.createElement('a');neighbor.href='/neighbor/';target.append(neighbor);
+          states.badgeMixed=visible(target);neighbor.remove();
+          links[0].href='/editorial/';states.badgeNoTitle=visible(target);
+          links[0].setAttribute('href',originals[0]);
+          if(target.matches('.td_module_flex')){
+            slot.className='td-editor-date';target.querySelector('.td-module-meta-info').append(slot);
+            states.dateBadge=visible(target);
+          }
+          slot.remove();
+        }
+        if (${f.id === 'qa-front'}) {
+          const author=target.querySelector('.entry-author-link'),url=author.href;
+          author.rel='alternate';states.wrongRel=visible(target);author.rel='author';
+          author.href='https://www.quiantella.it/author/unverified/';states.wrongAuthor=visible(target);author.href=url;
+          const shell=target.closest('.entry-single');
+          shell.classList.add('type-post');states.post=visible(target);shell.classList.remove('type-post');
+          target.parentElement.classList.add('entry-content');states.nestedBody=visible(target);target.parentElement.classList.remove('entry-content');
+          states.shellRestored=visible(target);
+        }
+        if (${f.id === 'colli-front'}) {
+          const shell=document.querySelector('#post-862'), badge=target.querySelector('.uael-listing__terms-link'), url=badge.href;
+          badge.href='https://daicollifiorentini.it/category/unknown/';states.unverifiedTerm=visible(target);badge.href=url;
+          badge.className='author';states.author=visible(target);badge.className='uael-listing__terms-link';
+          const byline=target.querySelector('[rel="author"]'),author=byline.href;
+          byline.rel='alternate';states.wrongRel=visible(target);byline.rel='author';
+          byline.href='https://daicollifiorentini.it/author/unverified/';states.wrongAuthor=visible(target);byline.href=author;
+          links[1].href='/different/';states.differentImage=visible(target);links[1].setAttribute('href',originals[1]);
+          shell.id='post-123';states.wrongPage=visible(target);shell.id='post-862';
+          shell.classList.add('type-post');states.post=visible(target);shell.classList.remove('type-post');
+          target.parentElement.classList.add('entry-content');states.nestedBody=visible(target);target.parentElement.classList.remove('entry-content');
+          states.shellRestored=visible(target);
+        }
         listing.className='entry-content';states.ancestorBody=visible(target);listing.className='';
         target.classList.add('entry-content');states.selfBody=visible(target);target.classList.remove('entry-content');
         const prose=document.createElement('div');prose.className='post-content';prose.textContent='Article prose';target.append(prose);states.descendantBody=visible(target);prose.remove();
@@ -76,6 +127,19 @@ export async function testNativeStyles({ send, evaluate, frame, text, root }) {
       })()`);
       const expected = { initial: false, href: true, hrefRestore: false, absolute: false, query: true, base: true, baseRestore: false, mixed: true, mixedRestore: false, mixedRegistered: true, ancestorBody: true, selfBody: true, descendantBody: true, neighbor: true, reordered: false, neighborAfter: true, lazy: false, classChanged: !['firenze-hero', 'firenze-image'].includes(f.id), scopeChanged: site !== 'firenze', final: false, bodyLink: true };
       if (!['firenze-hero', 'firenze-image'].includes(f.id)) expected.nested = true;
+      if (site === 'gdc') Object.assign(expected, {
+        badge: false, badgeQuery: true, badgeWrongSection: true, badgeForeign: true,
+        badgeArticle: true, badgeWrongSlot: true, badgeRestored: false,
+        badgeDuplicate: true, badgeMixed: true, badgeNoTitle: true,
+      });
+      if (f.id === 'gdc-home') expected.dateBadge = false;
+      if (f.id === 'qa-front') Object.assign(expected, {
+        wrongRel: true, wrongAuthor: true, post: true, nestedBody: true, shellRestored: false,
+      });
+      if (f.id === 'colli-front') Object.assign(expected, {
+        unverifiedTerm: true, author: true, differentImage: true, wrongPage: true,
+        wrongRel: true, wrongAuthor: true, post: true, nestedBody: true, shellRestored: false,
+      });
       // The hero/image layouts are identified by child structure, not a class
       // on the anchor.
       assert.deepEqual(result.states, expected, f.id);
@@ -107,6 +171,6 @@ export async function testNativeStyles({ send, evaluate, frame, text, root }) {
       assert.equal(await evaluate(`(()=>{const s=document.createElement('style');s.textContent=${JSON.stringify(sheet)};document.head.append(s);return Array.from(document.querySelector('.searchpage').children).every(n=>getComputedStyle(n).display!=='none')})()`),true);
     }
   }
-  console.log('Applied native stylesheet lifecycle (13 layouts):', JSON.stringify(results));
+  console.log(`Applied native stylesheet lifecycle (${results.length} layouts)`, JSON.stringify(results));
   return results;
 }

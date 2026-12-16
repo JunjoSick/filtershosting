@@ -1,5 +1,8 @@
 # October 8 disclosure queue review
 
+The [December 15 recovery](2026-12-15-recovery.md) subsequently included the
+five GDC additions recommended here. The following findings describe October.
+
 Reviewed 2026-10-09 against main `733861661a609ad5453207c899ae6e48e11db3cb`.
 Queue source: [workflow 37775388864](https://github.com/JunjoSick/filtershosting/actions/runs/37775388864), publish job `113304860921`.
 The log contains exactly 5 GDC, 29 QuiAntella and 43 Colli `ambiguous-disclosure` paths. Firenze's separate 120 review-only paths are outside this review.

@@ -7,13 +7,37 @@ import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-// Piped output is otherwise discarded: keep failing TAP lines and the stderr
-// tail in the error so a flaky step is diagnosable from the job log.
+// Node's spec reporter uses a cross, while TAP uses "not ok". Preserve both
+// in the bounded diagnostic instead of losing the test name on retries.
 export function failureDetail(error) {
   const out = String(error?.stdout || ''); const err = String(error?.stderr || '');
-  const failing = out.split('\n').filter(line => /^\s*not ok\b|^\s*(error|failureType|code):/.test(line)).slice(0, 20);
+  const failing = out.split('\n').filter(line => /^\s*(?:not ok\b|✖|(?:error|failureType|code):)/.test(line)).slice(0, 20);
   const tail = err.trim().split('\n').slice(-15);
   return [...failing, ...tail].join('\n').slice(0, 4000);
+}
+
+// A healthy feed can still stop yielding accepted disclosures after a theme
+// change. Surface held evidence and worker trouble even on a successful run.
+// Only fixed labels and counts go into the summary or workflow annotation.
+export function discoverySummary(report) {
+  if (!report) return { markdown: '', attention: 0 };
+  const rows = ['| Site | Status | Records | Added | Review | Check |',
+    '| --- | --- | ---: | ---: | ---: | ---: |'];
+  let attention = 0;
+  for (const [site, name] of Object.entries({ gdc: 'Gazzettino', quiantella: 'QuiAntella', colli: 'Dai Colli', firenze: 'Firenze' })) {
+    const r = report[site];
+    if (!r) continue;
+    const review = r.review || [];
+    const flagged = review.filter(({ reason }) => {
+      if (r.reviewOnly || reason === 'historical-or-unverified-date') return false;
+      if (site === 'gdc') return true; // Dedicated sponsorship search, unlike the general WP feeds.
+      return !['no-supported-disclosure', 'document-active-content'].includes(reason);
+    }).length + (r.invalidURLs || 0);
+    attention += flagged;
+    rows.push(`| ${name} | ${r.reviewOnly ? 'review only' : r.status} | ${r.records ?? '—'} | ${r.added ?? '—'} | ${review.length} | ${flagged} |`);
+  }
+  if (attention) rows.push('', '**Check** counts invalid URLs, unresolved recent GDC search results and other disclosure or processing holds. See the discovery log for exact paths and reasons.');
+  return { markdown: rows.join('\n') + '\n', attention };
 }
 export function runCommand(command, args, options) {
   try {
@@ -135,7 +159,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const result = await reconcile(process.cwd());
     const message = `Article-card publisher: ${result.status}; main ${result.head}; pass ${result.attempt}; partial discovery: ${!!result.partial}.`;
     console.log(message);
-    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `${message}\n`);
+    const { markdown, attention } = discoverySummary(result.report);
+    if (attention) console.warn(`::warning title=Article discovery needs review::Check ${attention} unresolved result(s) in the discovery log. No ambiguous path was added.`);
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `${message}\n\n${markdown}`);
     if (result.partial) {
       const failures = Object.entries(result.report).filter(([, r]) => r.status !== 'complete').map(([s, r]) => `${s}: ${r.status}${r.reason ? ' (' + r.reason + ')' : ''}`).join('; ');
       console.error('Successful sites reconciled; other sites kept last-good state: ' + failures);
