@@ -161,6 +161,12 @@ test('daily summary calls out a silent GDC regression and worker trouble without
   assert.ok(markdown.includes('| Firenze | review only | 1 | 0 | 1 | 0 |'));
   assert.ok(!markdown.includes('private-fixture'));
   assert.equal(discoverySummary({ gdc: site('historical-or-unverified-date'), colli: site('no-supported-disclosure') }).attention, 0);
+  const held = site('no-supported-disclosure', 'document-active-content', 'document-active-content');
+  held.review[0].disclosureHint = held.review[1].disclosureHint = true;
+  const warning = discoverySummary({ colli: held });
+  assert.equal(warning.attention, 2);
+  assert.ok(warning.markdown.includes('| Dai Colli | complete | 3 | 0 | 3 | 2 |'));
+  assert.ok(!warning.markdown.includes('private-fixture'));
   assert.equal(discoverySummary().markdown, '');
   const fallback = discoverySummary({ colli: { ...site('no-supported-disclosure'), status: 'published-only' } });
   assert.ok(fallback.markdown.includes('Dai Colli used public RSS'));

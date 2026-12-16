@@ -28,8 +28,9 @@ export function discoverySummary(report) {
     const r = report[site];
     if (!r) continue;
     const review = r.review || [];
-    const flagged = review.filter(({ reason }) => {
+    const flagged = review.filter(({ reason, disclosureHint }) => {
       if (r.reviewOnly || reason === 'historical-or-unverified-date') return false;
+      if (disclosureHint) return true;
       if (site === 'gdc') return true; // Dedicated sponsorship search, unlike the general WP feeds.
       return !['no-supported-disclosure', 'document-active-content'].includes(reason);
     }).length + (r.invalidURLs || 0);

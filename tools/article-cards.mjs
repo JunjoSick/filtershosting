@@ -275,7 +275,11 @@ export async function discover(root, { get, now = Date.now(), log = console.log,
           const delta = JSON.stringify(p).length + 1;
           if (registryCount >= 50000 || registryLength + delta > MAX_REGISTRY_LENGTH) review.push({ path: p, reason: 'registry-capacity-limit' });
           else { adds.add(p); registryCount++; registryLength += delta; }
-        } else review.push({ path: p, reason: decision.reason || (r.published > cutoff ? 'ambiguous-disclosure' : 'historical-or-unverified-date') });
+        } else {
+          const held = { path: p, reason: decision.reason || (r.published > cutoff ? 'ambiguous-disclosure' : 'historical-or-unverified-date') };
+          if (decision.metrics?.disclosureHint) held.disclosureHint = true;
+          review.push(held);
+        }
       }
       signal.throwIfAborted();
       const added = adds.size - state.sites[site].additions.length;
