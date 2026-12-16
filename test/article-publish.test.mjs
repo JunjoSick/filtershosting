@@ -6,7 +6,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { reconcile, runCommand, failureDetail, discoverySummary } from '../tools/publish-article-cards.mjs';
+import { reconcile, runCommand, failureDetail, discoverySummary, discoveryFailures } from '../tools/publish-article-cards.mjs';
 import { DISCOVERY_PROCESS_MS } from '../tools/article-cards.mjs';
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
@@ -58,6 +58,41 @@ test('atomic publication modifies only article outputs and a second run is a byt
   const f=await fixture(t); const first=await f.publish(); assert.equal(first.status,'published'); assert.equal(first.partial,true); assert.equal(first.report.colli.status,'complete'); assert.equal(first.report.firenze.status,'failed'); const before=f.head();
   const files=git(f.remote,'diff','--name-only','main^','main').split('\n'); assert.deepEqual(files.sort(),['article-cards/registries/daicollifiorentini.it.json','article-cards/state.json','fucksponsors.txt','sponsored-article-cards.txt']);
   const next=await f.publish();assert.equal(next.status,'current');assert.equal(next.partial,true); assert.equal(f.head(),before); f.clean();
+});
+test('publisher recovers verified new Colli posts during an HTML outage and reports the coverage limit', async t => {
+  const f = await fixture(t);
+  const origin = 'https://daicollifiorentini.it';
+  const item = (slug, days, article) => {
+    const link = `${origin}/${slug}/`;
+    const when = new Date(Date.now() - days * 86400000).toUTCString();
+    const footer = `<p>L'articolo <a href="${link}">Example</a> proviene da <a href="${origin}">Notizie in Tempo Reale dal Territorio</a>.</p>`;
+    return `<item><link>${link}</link><pubDate>${when}</pubDate><c:encoded><![CDATA[<p>${article}</p>${footer}]]></c:encoded></item>`;
+  };
+  const xml = `<rss xmlns:c="http://purl.org/rss/1.0/modules/content/"><channel>${item('invented-rss-paid', 1, 'Articolo ADV')}${item('invented-rss-news', 9, 'News')}</channel></rss>`;
+  const gdc = '<rss xmlns:c="http://purl.org/rss/1.0/modules/content/"><channel><item><link>https://www.gazzettinodelchianti.it/invented-news/</link><pubDate>Fri, 02 Oct 2026 10:00:00 GMT</pubDate><c:encoded>News</c:encoded></item></channel></rss>';
+  await f.change('fixture-http.cjs', `
+if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) throw Error('credential leak');
+global.fetch = async url => {
+  const u = new URL(url);
+  if (u.origin === '${origin}' && u.pathname === '/feed/') return new Response(${JSON.stringify(xml)});
+  if (u.origin === '${origin}') return new Response('<title>Temporarily unavailable</title>', { headers: { 'content-type': 'text/html' } });
+  if (u.hostname.includes('gazzettino')) return new Response(${JSON.stringify(gdc)});
+  if (u.hostname.includes('firenze')) return new Response('<article class="thumb-info"><a href="/news.html">News</a></article>');
+  return new Response('[]', { headers: { 'x-wp-totalpages': '1' } });
+};
+`);
+  const result = await f.publish({ maxAttempts: 1 });
+  assert.equal(result.status, 'published'); assert.equal(result.partial, true);
+  assert.equal(result.report.colli.status, 'published-only');
+  assert.equal(result.report.colli.added, 1); assert.equal(discoveryFailures(result.report), '');
+  const state = JSON.parse(git(f.remote, 'show', 'main:article-cards/state.json'));
+  assert.ok(state.sites.colli.additions.includes('/invented-rss-paid/'));
+  assert.ok(!state.sites.colli.additions.includes('/invented-rss-news/'));
+  assert.match(discoverySummary(result.report).markdown, /Edits to older posts could not be checked/);
+  for (const status of ['bounded-gap', 'failed']) {
+    assert.equal(discoveryFailures({ ...result.report, gdc: { status } }), 'gdc: ' + status);
+  }
+  f.clean();
 });
 test('actual publisher rejects ambiguous RSS dates and cannot commit the invented path', async t => {
   const f = await fixture(t);
@@ -127,4 +162,7 @@ test('daily summary calls out a silent GDC regression and worker trouble without
   assert.ok(!markdown.includes('private-fixture'));
   assert.equal(discoverySummary({ gdc: site('historical-or-unverified-date'), colli: site('no-supported-disclosure') }).attention, 0);
   assert.equal(discoverySummary().markdown, '');
+  const fallback = discoverySummary({ colli: { ...site('no-supported-disclosure'), status: 'published-only' } });
+  assert.ok(fallback.markdown.includes('Dai Colli used public RSS'));
+  assert.ok(fallback.markdown.includes('Edits to older posts could not be checked'));
 });

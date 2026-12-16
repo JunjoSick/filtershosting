@@ -116,6 +116,13 @@ Discovery is bounded and sequential:
 - QA and Colli: at most four public API pages of 100 records, sorted by modified
   time. GMT dates, order, body fields and pagination headers must be present.
   Stop after the seven-day overlap or the reported final page.
+- If Dai Colli still returns HTTP 200 HTML for its JSON endpoint after a retry,
+  discard any partial API results and check its [public RSS feed](https://daicollifiorentini.it/feed/).
+  Use at most eight ten-item pages out of unused request slots, reserving three
+  for Firenze. Unique items must descend by publication time from within the
+  last seven days to before that window. Missing overlap, invalid XML, repeated
+  links, stale data and unrecognized URL parameters prevent publication.
+  The feed cannot establish when older posts changed.
 - GDC: at most three pages for each of the two recovered sponsored RSS queries.
   Classify article-local `content:encoded`, without fetching linked articles.
   The denied REST API, historic disclosure census and full sitemap crawl are
@@ -130,9 +137,9 @@ modified-article guarantee. Longer outages, prolific feeds, reordered feeds,
 older changed RSS stories and page-layout changes can leave coverage gaps. A
 truncated overlap never contributes additions. Responses are limited to 4 MB.
 Requests get 15 seconds and one retry for transient failures. The first retry
-per site can take 30 seconds. An HTML response from a JSON endpoint gets one
-retry and a short error description if it persists. Authentication, forbidden,
-missing and rate-limited responses are terminal. Redirects are rejected.
+per site can take 30 seconds. On the first retry per site, HTML from a JSON
+endpoint gets a five-second pause. A persistent error gets a short diagnostic.
+HTTP 401, 403, 404 and 429 responses are terminal. Redirects are rejected.
 
 Automatic additions require a verified publication timestamp strictly after the
 fixed freeze `2026-10-01T23:59:59Z` (October 2, 01:59:59 in Italy). This preserves
@@ -160,6 +167,11 @@ as `INFORMAZIONE PUBBLICITARIA` remains review-only until separately approved.
   the reviewed structure. Only the exact digest of the reviewed Elementor
   drop-cap defaults is accepted there. A different stylesheet, hidden wrapper
   or a mention in ordinary prose stays in review.
+- For Colli RSS, accept a clean article link or the exact RSS tracking query
+  with the article slug as its campaign. Before classification the worker must
+  independently match the clean link in the final branded attribution, including
+  the publisher's name and root URL. Only the verified path can be published.
+  The usual disclosure checks still apply.
 
 Ordinary markup before a separate clean disclosure no longer vetoes the body:
 links, images/figures, headings, lists and unrelated paragraph attributes are
@@ -212,9 +224,12 @@ connected to the private swipe-review application. Failed sites are reported
 explicitly. Complete sites can contribute additions even when another site fails
 or has a truncated overlap; those other sites retain their exact last-good state.
 The discovery CLI returns the report separately from coherent generated outputs.
-After safely reconciling complete sites, the publisher marks partial discovery
-with exit status 2 and a job summary. A repeated partial run remains a byte-stable
-no-op. This keeps failures visible without indefinitely blocking unrelated sites.
+After reconciling complete sites, the publisher reports any `failed` or
+`bounded-gap` site with exit status 2 and a job summary. A repeated partial run
+remains a byte-stable no-op. A verified seven-day Dai Colli RSS recovery is
+marked `published-only` and partial, with a workflow warning about unchecked
+edits. It can publish new articles. Any simultaneous site failure still
+produces exit status 2. Subsequent runs always try the API first.
 
 The daily job summary shows counts by site. A warning on an otherwise successful
 run flags invalid URLs, recent unresolved GDC sponsorship-search results, held
@@ -231,6 +246,7 @@ recent non-blocked article `ambiguous-disclosure`:
 | `document-active-content` | The whole-fragment active-element/event-handler veto fired, whether or not a disclosure is also present |
 | `unsupported-disclosure-context` | A label matched but its subtree or ancestor context failed the supported formatting checks |
 | `unsafe-disclosure-tail` | A candidate label passed its own context checks but following content was too long or structurally unsupported |
+| `unverified-feed-attribution` | A Dai Colli feed item lacked a matching clean self-link or publisher attribution. If every candidate fails that check, the site fails. |
 
 Diagnostics identify one encountered blocker. A later independently
 valid label still qualifies under the same rules. Missing/unsupported bodies and
@@ -242,7 +258,9 @@ and the separate recommendations based on publisher disclosures.
 
 The 17 sequential requests allow up to 527 seconds for two 15-second attempts
 and a one-second delay each. One longer retry per publisher adds at most 60
-seconds. Discovery has a global 600-second abort deadline including body reads.
+seconds. The two WordPress sites can add four seconds each to the retry delay,
+bringing the total to 595 seconds. Discovery has a global 600-second abort
+deadline including body reads.
 Its child process has a 660-second allowance. The 60-minute workflow job allows three discovery
 children plus normal verification and transport work; pathological repeated
 install/transport stalls can still exhaust it. Git/install/test subprocesses retain their

@@ -21,8 +21,8 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const host = site => new URL(SITES[site]).hostname.replace(/^www\./, '');
 export const CLASSIFICATION_CUTOFF = '2026-10-01T23:59:59Z';
 const cutoff = Date.parse(CLASSIFICATION_CUTOFF);
-// At most 17 × (15 + 1 + 15) seconds plus one extra 15s per publisher
-// on its first retry. Keep the whole job bounded even on stalled bodies.
+// 17 × (15 + 1 + 15) seconds, one extra 15s per origin on its first retry
+// and up to 4s of additional backoff per WordPress origin. At most 595s.
 export const DISCOVERY_BUDGET_MS = 600_000;
 export const DISCOVERY_PROCESS_MS = 660_000;
 export const MAX_PATH_LENGTH = 4096;
@@ -161,6 +161,36 @@ export async function collect(site, { get, now = Date.now(), signal }) {
   return { records, complete: true, reviewOnly: true };
 }
 
+// Dai Colli advertises this separate public feed on its homepage. It cannot
+// tell us when an older article changed. Use it only after HTML at the REST
+// endpoint and never merge a partial REST page with a feed result.
+async function collectColliFeed({ get, now, signal, limit }) {
+  const records = []; const seen = new Set();
+  let prior = Infinity;
+  const boundary = now - 7 * 86400000;
+  for (let page = 1; page <= Math.min(limit, 8); page++) {
+    const url = SITES.colli + '/feed/' + (page === 1 ? '' : '?paged=' + page);
+    const response = await get(url);
+    const items = await parseRSS(response.text, { signal });
+    if (items.length > 10) throw Error('Unexpected Dai Colli RSS page size');
+    for (const { url: raw, html, published } of items) {
+      const { pathname } = new URL(raw);
+      const canonical = SITES.colli + pathname;
+      const tracked = canonical + '?utm_source=rss&utm_medium=rss&utm_campaign=' + pathname.slice(1, -1);
+      if (!/^\/[a-z0-9][a-z0-9-]*\/$/.test(pathname) || !exactPath('colli', canonical) ||
+          (raw !== canonical && raw !== tracked) || seen.has(pathname) || !html.trim() ||
+          published > prior || published > now + 300000) throw Error('Unverified Dai Colli RSS identity, order or body');
+      seen.add(pathname); prior = published;
+      records.push({ url: canonical, published, html });
+    }
+    // A short, stale or truncated page alone is no proof of the overlap.
+    if (records[0].published < boundary) throw Error('Stale Dai Colli RSS feed');
+    if (prior < boundary) return { records, complete: true, colliFeed: true };
+    if (items.length < 10) break;
+  }
+  return { records, complete: false, colliFeed: true };
+}
+
 // A WordPress REST endpoint can answer 200 with an HTML cache/error/challenge
 // page. Name it (content type plus a short sanitized <title>) and retry it like
 // a transport error instead of surfacing a bare JSON.parse failure.
@@ -179,27 +209,47 @@ export function httpClient({ fetcher = fetch, wait = ms => new Promise(r => setT
         const extra = attempt === 1 && !extended.has(origin);
         if (extra) extended.add(origin);
         const requestSignal = AbortSignal.any([AbortSignal.timeout(requestTimeoutMs * (extra ? 2 : 1)), ...(signal ? [signal] : [])]);
-        const response = await fetcher(url, { redirect: 'error', credentials: 'omit', signal: requestSignal, headers: { 'User-Agent': 'filtershosting-article-cards/1.0 (bounded daily discovery)' } });
+        const headers = { 'User-Agent': 'filtershosting-article-cards/1.0 (bounded daily discovery)' };
+        if (json) headers.Accept = 'application/json';
+        const response = await fetcher(url, { redirect: 'error', credentials: 'omit', signal: requestSignal, headers });
         if ([401,403,404,429].includes(response.status)) throw Object.assign(new Error(`HTTP ${response.status}`), { terminal: true });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         let text = ''; const reader = response.body.getReader(); const decoder = new TextDecoder(); let bytes = 0;
         try { for (;;) { const { done, value } = await reader.read(); if (done) break; bytes += value.length; if (bytes > 4_000_000) throw Object.assign(new Error('Response too large'), { terminal: true }); text += decoder.decode(value, { stream: true }); } }
         finally { await reader.cancel(); }
         text += decoder.decode();
-        if (json && !/^\s*[[{]/.test(text)) throw new Error(describeNonJSON(text, response.headers));
+        if (json && !/^\s*[[{]/.test(text)) {
+          const error = new Error(describeNonJSON(text, response.headers));
+          if (response.status === 200 && /^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '')) error.code = 'WP_HTML_RESPONSE';
+          throw error;
+        }
         return { text, headers: response.headers };
-      } catch (error) { if (signal?.aborted || error.terminal || attempt === 1) throw error; await wait(1000); }
+      } catch (error) {
+        if (signal?.aborted || error.terminal || attempt === 1) throw error;
+        await wait(error.code === 'WP_HTML_RESPONSE' && !extended.has(origin) ? 5000 : 1000);
+      }
     }
   };
 }
 export async function discover(root, { get, now = Date.now(), log = console.log, signal = AbortSignal.timeout(DISCOVERY_BUDGET_MS) } = {}) {
   get ??= httpClient({ signal });
+  let used = 0;
+  const countedGet = (...args) => { used++; return get(...args); };
   const state = await load(root); const report = {};
   const classifier = new DisclosureClassifier();
   try { for (const site of Object.keys(SITES)) {
     try {
       signal.throwIfAborted();
-      const batch = await collect(site, { get, now, signal });
+      let batch;
+      try { batch = await collect(site, { get: countedGet, now, signal }); }
+      catch (error) {
+        if (site !== 'colli' || error.code !== 'WP_HTML_RESPONSE' || signal.aborted) throw error;
+        // Borrow only unused GDC/WP page slots. Leave all three Firenze
+        // requests available within the existing 17-request budget.
+        try { batch = await collectColliFeed({ get: countedGet, now, signal, limit: 17 - 3 - used }); }
+        catch (feedError) { throw Error(`${error.message}. Public RSS failed: ${feedError.message}`); }
+        batch.fallbackReason = error.message;
+      }
       const baseline = await readJSON(root, `article-cards/baseline/${site}.json`);
       const existing = new Set([...baseline.paths, ...state.sites[site].additions]);
       const adds = new Set(state.sites[site].additions); const review = []; let invalidURLs = 0;
@@ -220,7 +270,7 @@ export async function discover(root, { get, now = Date.now(), log = console.log,
         if (existing.has(p)) continue;
         if (site === 'gdc' && p === '/pubblicita-sul-gazzettino-del-chianti-e-delle-colline-fiorentine/') continue;
         if (conflicts.has(p)) { review.push({ path: p, reason: 'conflicting-records' }); continue; }
-        const decision = !batch.reviewOnly && r.published > cutoff ? await classifier.classify(site, r.html, { signal, link: SITES[site] + p }) : { decision: 'review' };
+        const decision = !batch.reviewOnly && r.published > cutoff ? await classifier.classify(site, r.html, { signal, link: SITES[site] + p, colliFeed: batch.colliFeed }) : { decision: 'review' };
         if (decision.decision === 'block') {
           const delta = JSON.stringify(p).length + 1;
           if (registryCount >= 50000 || registryLength + delta > MAX_REGISTRY_LENGTH) review.push({ path: p, reason: 'registry-capacity-limit' });
@@ -229,8 +279,13 @@ export async function discover(root, { get, now = Date.now(), log = console.log,
       }
       signal.throwIfAborted();
       const added = adds.size - state.sites[site].additions.length;
+      if (batch.colliFeed && !added && review.length && review.every(r => r.reason === 'unverified-feed-attribution')) {
+        throw Error(`${batch.fallbackReason}. Public RSS failed: no verifiable item attributions`);
+      }
       state.sites[site].additions = [...adds].sort();
-      report[site] = { status: batch.complete ? 'complete' : 'bounded-gap', reviewOnly: !!batch.reviewOnly, records: batch.records.length, invalidURLs, added, review };
+      const status = !batch.complete ? 'bounded-gap' : batch.colliFeed ? 'published-only' : 'complete';
+      report[site] = { status, reviewOnly: !!batch.reviewOnly, records: batch.records.length, invalidURLs, added, review };
+      if (batch.colliFeed) report[site].reason = batch.fallbackReason;
     } catch (e) { report[site] = { status: 'failed', reason: e.message }; }
   } } finally { await classifier.close(); }
   // State and outputs are committed together in an isolated Git worktree.
