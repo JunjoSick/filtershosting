@@ -1,4 +1,5 @@
 import { parseHTML } from 'linkedom';
+import { colliDropCapStyle, colliIntro, gdcEmptyParagraph, gdcGallery, stripGdcAttribution } from './article-publisher-markup.mjs';
 
 const labels = {
   gdc: /^(?:CONTENUTO SPONSORIZZATO|\(CONTENUTO SPONSORIZZATO\))$/i,
@@ -11,6 +12,11 @@ const labels = {
 const supported = new Set(['MAIN', 'ARTICLE', 'SECTION', 'DIV', 'P', 'PRE', 'BR', 'SPAN', 'STRONG', 'B', 'EM', 'I', 'SMALL', 'U']);
 const active = new Set(['STYLE', 'SCRIPT', 'LINK', 'IFRAME', 'OBJECT', 'EMBED']);
 const normalize = text => text.replace(/\s+/g, ' ').trim();
+// The only style tolerated on the ordinary GDC evidence chain: a horizontal
+// alignment declaration. It cannot hide, move or overlay text. Everything else
+// (any other declaration, comments, var(), class, id, aria-*) stays review-only.
+const inertStyle = /^\s*text-align\s*:\s*(?:left|right|center|justify)\s*;?\s*$/i;
+const inertAttribute = attribute => attribute.name.toLowerCase() === 'style' && inertStyle.test(attribute.value);
 
 const empty = () => ({ text: '', long: false, lastLine: '', lineLong: false, br: false });
 function append(to, child) {
@@ -25,13 +31,20 @@ function append(to, child) {
 }
 const tailJoin = (a, b) => normalize(a + ' ' + b).slice(0, 600);
 
-export function classify(site, html, { budgetMs = 250, maxNodes = 50000, maxDepth = 128, metrics = {} } = {}) {
-  if (!labels[site] || typeof html !== 'string' || html.length > 2_000_000) return 'review';
+export function classify(site, html, { link, budgetMs = 250, maxNodes = 50000, maxDepth = 128, metrics = {} } = {}) {
+  // Diagnostics describe the evidence contract, never a keep/ad decision.
+  // Clear prior results if a caller reuses its metrics object.
+  delete metrics.reason; delete metrics.limited;
+  const review = reason => { metrics.reason = reason; return 'review'; };
+  if (!labels[site]) return review('unsupported-disclosure-site');
+  if (typeof html !== 'string' || html.length > 2_000_000) return review('unreadable-content');
   const deadline = performance.now() + budgetMs;
   const limit = reason => { metrics.limited = reason; return 'review'; };
   if (budgetMs <= 0) return limit('time-limit');
   const { document } = parseHTML('<html><body><main></main></body></html>');
   const root = document.querySelector('main'); root.innerHTML = html;
+  if (site === 'gdc') stripGdcAttribution(root, link);
+  let introStyle;
   const nodes = []; const metadata = new Map(); const stack = [{ node: root, depth: 0, context: true }];
   metrics.nodes = 0; metrics.operations = 0;
   while (stack.length) {
@@ -42,19 +55,29 @@ export function classify(site, html, { budgetMs = 250, maxNodes = 50000, maxDept
     let plain = true;
     if (node.nodeType === 1) {
       const tag = node.tagName.toUpperCase(); const attributes = node.attributes;
-      if (active.has(tag)) return 'review';
+      if (tag === 'STYLE' && site === 'colli' && !introStyle && colliDropCapStyle(node)) introStyle = node;
+      else if (active.has(tag) && !(site === 'gdc' && tag === 'STYLE' && gdcGallery(node))) return review('document-active-content');
       for (const attribute of attributes) {
         metrics.operations++;
         if (metrics.operations % 128 === 0 && performance.now() > deadline) return limit('time-limit');
         // Case-insensitive event handlers are active even on an unrelated
         // image/link. Ordinary href/src/class/id/style attributes are not.
-        if (attribute.name.toLowerCase().startsWith('on')) return 'review';
+        if (attribute.name.toLowerCase().startsWith('on')) return review('document-active-content');
       }
-      plain = supported.has(tag) && attributes.length === 0;
+      plain = supported.has(tag) && (!attributes.length || site === 'gdc' &&
+        ([...attributes].every(inertAttribute) || gdcEmptyParagraph(node)));
     }
     const eligibleContext = context && plain;
     metadata.set(node, { summary: empty(), tail: '', context: eligibleContext, plainTree: plain }); nodes.push(node);
     for (let child = node.lastChild; child; child = child.previousSibling) stack.push({ node: child, depth: depth + 1, context: eligibleContext });
+  }
+  // The heading exception must pass the same whole-fragment checks as any
+  // other label. Never ignore even the pinned CSS outside that exact shape.
+  if (site === 'colli') {
+    const intro = colliIntro(root, introStyle);
+    if (performance.now() > deadline) return limit('time-limit');
+    if (intro) return 'block';
+    if (introStyle) return review('document-active-content');
   }
   for (let i = nodes.length - 1; i >= 0; i--) {
     const node = nodes[i]; const info = metadata.get(node); const summary = info.summary;
@@ -70,6 +93,7 @@ export function classify(site, html, { budgetMs = 250, maxNodes = 50000, maxDept
       append(summary, childInfo.summary); info.plainTree &&= childInfo.plainTree; metrics.operations++;
     }
   }
+  let heldLabelReason;
   for (const node of nodes) {
     const info = metadata.get(node); let following = '';
     // Parent-first traversal shares each ancestor's already bounded suffix.
@@ -82,9 +106,13 @@ export function classify(site, html, { budgetMs = 250, maxNodes = 50000, maxDept
       metrics.operations++;
     }
     if (metrics.operations % 128 === 0 && performance.now() > deadline) return limit('time-limit');
-    if (!info.context || !info.plainTree || !['P', 'DIV', 'PRE'].includes(node.tagName) || info.tail.length >= 600) continue;
+    if (!['P', 'DIV', 'PRE'].includes(node.tagName)) continue;
     const s = info.summary;
-    if (!s.long && labels[site].test(normalize(s.text)) || node.tagName !== 'PRE' && s.br && !s.lineLong && labels[site].test(normalize(s.lastLine))) return 'block';
+    const matched = !s.long && labels[site].test(normalize(s.text)) || node.tagName !== 'PRE' && s.br && !s.lineLong && labels[site].test(normalize(s.lastLine));
+    if (!matched) continue;
+    if (!info.context || !info.plainTree) { heldLabelReason ??= 'unsupported-disclosure-context'; continue; }
+    if (info.tail.length >= 600) { heldLabelReason ??= 'unsafe-disclosure-tail'; continue; }
+    return 'block';
   }
-  return 'review';
+  return review(heldLabelReason || 'no-supported-disclosure');
 }

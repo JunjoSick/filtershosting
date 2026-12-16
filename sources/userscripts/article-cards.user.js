@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         fucksponsors
 // @namespace    https://github.com/JunjoSick/filtershosting
-// @version      1.0.5
+// @version      1.0.6
 // @description  Articoli sponsorizzati e promozionali.
 // @match        https://www.quiantella.it/*
 // @match        https://quiantella.it/*
@@ -24,7 +24,7 @@
   'use strict';
   // Exact digest transitions must be separately reviewed with all removed
   // paths. Only the approved 40-to-32 Colli release transition is pinned.
-  const CONFIG = /*__CONFIG__*/ { registryBase: 'https://raw.githubusercontent.com/JunjoSick/filtershosting/main/article-cards/registries', version: '1.0.5', reviewedRemovals: [{"host":"daicollifiorentini.it","fromSnapshot":"812e243fd27aa25f597c3328fdb911a6f2e89e765df5c0f219e201b323230083","toSnapshot":"b18b892ea2a1ae324390ee9c0cd389671826a250888d1d1602acb3768a020be1","reviewId":"fucksponsors-release-2026-10-05","removedPaths":["/cef-di-giacomo-bandinelli-cambia-i-tuoi-infissi-a-meta-prezzo/","/deliburger-guarda-oltre-tra-aperitivi-pre-tuscany-hall-e-novita-ecco-il-burger-delibeyond/","/eventi-deliburger-e-tuscany-hall-fatti-un-deliape-e-goditi-lo-show-di-angelo-pintusdeliburger/","/lo-street-food-holle-market-si-trasferisce-su-glovo-i-prodotti-direttamente-a-domicilio/","/novita-il-favoloso-panettone-artigianale-di-marco-manzi-al-deliburger-anche-domicilio/","/ore-2045-fiorentina-vs-milan-prima-dello-stadio-al-deliburger/","/studio-alfa-omega-di-antella-integra-team-e-servizi/","/svuotatutto-allholle-market-promo-birra-e-dj-v-per-finire-in/"]}], debug: false };
+  const CONFIG = /*__CONFIG__*/ { registryBase: 'https://raw.githubusercontent.com/JunjoSick/filtershosting/main/article-cards/registries', version: '1.0.6', reviewedRemovals: [{"host":"daicollifiorentini.it","fromSnapshot":"812e243fd27aa25f597c3328fdb911a6f2e89e765df5c0f219e201b323230083","toSnapshot":"b18b892ea2a1ae324390ee9c0cd389671826a250888d1d1602acb3768a020be1","reviewId":"fucksponsors-release-2026-10-05","removedPaths":["/cef-di-giacomo-bandinelli-cambia-i-tuoi-infissi-a-meta-prezzo/","/deliburger-guarda-oltre-tra-aperitivi-pre-tuscany-hall-e-novita-ecco-il-burger-delibeyond/","/eventi-deliburger-e-tuscany-hall-fatti-un-deliape-e-goditi-lo-show-di-angelo-pintusdeliburger/","/lo-street-food-holle-market-si-trasferisce-su-glovo-i-prodotti-direttamente-a-domicilio/","/novita-il-favoloso-panettone-artigianale-di-marco-manzi-al-deliburger-anche-domicilio/","/ore-2045-fiorentina-vs-milan-prima-dello-stadio-al-deliburger/","/studio-alfa-omega-di-antella-integra-team-e-servizi/","/svuotatutto-allholle-market-promo-birra-e-dj-v-per-finire-in/"]}], debug: false };
   const DAY = 86400000;
   const RETRY = 3600000;
   const MARK = 'data-local-article-card';
@@ -58,7 +58,26 @@
   }[host];
   const roots = definitions.map(d => d[0]).join(',');
   const protectedBodies = '.entry-content,.tdb_single_content,.td-post-content,.post-content,.ast-article-single,.alm-single-post';
+  // The two static homepages reuse single-post classes. Exempt only the
+  // shell around a verified listing widget, never a post within it.
+  const qaEntry = 'body.home.page.page-id-29399:not(.single) main#genesis-content > article.entry.entry-single.page.type-page:not(.type-post) > .entry-wrap.entry-wrap-single > div.entry-content.entry-content-single';
+  const qaListing = qaEntry + ' .mai-grid.entries.entries-grid > .entries-wrap > article.entry.entry-grid.type-post';
+  const qaProtected = protectedBodies.replace('.entry-content', `.entry-content:not(${qaEntry})`);
+  const colliPage = 'body.home.page.page-id-862:not(.single) article#post-862.page.type-page.ast-article-single:not(.type-post)';
+  const colliEntry = colliPage + ' > div.entry-content';
+  const colliListing = colliEntry + ' > div.elementor.elementor-862 .elementor-widget-uael-posts div.uael-post-wrapper';
+  const colliProtected = protectedBodies.split(',').map(s => {
+    if (s === '.ast-article-single') return `${s}:not(${colliPage})`;
+    if (s === '.entry-content') return `${s}:not(${colliEntry})`;
+    return s;
+  }).join(',');
   const scopeClasses = new Set(['home', 'search', 'single', 'search-results', 'sidebar', 'vc_widget_sidebar', 'tdb-single-related-posts', 'entry-content', 'tdb_single_content', 'td-post-content', 'post-content', 'ast-article-single', 'alm-single-post', 'jp-relatedposts-items']);
+  if (host === 'daicollifiorentini.it') {
+    for (const name of ['page', 'page-id-862', 'type-page', 'type-post', 'elementor', 'elementor-862', 'elementor-widget-uael-posts']) scopeClasses.add(name);
+  }
+  if (host === 'quiantella.it') {
+    for (const name of ['page', 'page-id-29399', 'type-page', 'type-post', 'entry', 'entry-single', 'entry-wrap', 'entry-wrap-single', 'entry-content-single', 'mai-grid', 'entries', 'entries-grid', 'entries-wrap']) scopeClasses.add(name);
+  }
   const key = 'article-cards-v1:' + host;
   let paths = new Set();
   let snapshot = '';
@@ -113,10 +132,37 @@
     } catch { return null; }
   }
 
+  // Match the native list. A different destination must be verified card
+  // metadata with both a known canonical URL and the correct slot.
+  function metadataLink(card, link, path, colliFront) {
+    if (host === 'quiantella.it' && card.matches('article.entry')) {
+      return link.matches('.entry-wrap > .entry-meta.entry-meta-before-content > .entry-author > a.entry-author-link[rel="author"]:only-of-type[href="https://www.quiantella.it/author/francesco-matteini/"]');
+    }
+    if (colliFront) {
+      const href = link.getAttribute('href');
+      if (/^https:\/\/daicollifiorentini\.it\/author\/(?:redazione|matteo-merciai|lorenzo-topello)\/$/.test(href)) {
+        return link.matches('.uael-post__content-wrap > .uael-post__meta-data > .uael-post__author > a[rel="author"]:only-of-type');
+      }
+      return /^https:\/\/daicollifiorentini\.it\/category\/(?:attualita|cronaca|sport)\/$/.test(href) &&
+        link.matches(':is(.uael-post__thumbnail,.uael-post__terms-wrap) > .uael-post__terms > a.uael-listing__terms-link:only-of-type');
+    }
+    if (host !== 'gazzettinodelchianti.it') return false;
+    const section = path.match(/^\/([a-z0-9-]+)\/[^/]+\/$/)?.[1];
+    if (!section || link.getAttribute('href') !== `https://www.gazzettinodelchianti.it/categoria/${section}/`) return false;
+    if (card.matches('.td_module_slide')) return link.matches('.td-slide-meta > .slide-meta-cat > a:only-of-type');
+    return link.matches('.td-module-container > .td-image-container > a.td-post-category:only-of-type') ||
+      card.matches('.td_module_flex') && link.matches('.td-module-meta-info > .td-editor-date > a.td-post-category:only-of-type');
+  }
+
   function parts(card) {
     const definition = definitions.find(d => card.matches(d[0]));
     if (!definition) return null;
-    if (card.closest(protectedBodies) || card.querySelector(protectedBodies) || card.querySelector(roots)) return null;
+    const colliFront = host === 'daicollifiorentini.it' && card.matches(colliListing);
+    const qaFront = host === 'quiantella.it' && card.matches(qaListing);
+    const protection = colliFront ? colliProtected : qaFront ? qaProtected : protectedBodies;
+    if (card.closest(protection) || card.querySelector(protectedBodies) || card.querySelector(roots)) return null;
+    if (colliFront && (!card.querySelector(':scope > .uael-post__bg-wrap > a.uael-post__complete-box-overlay[href]') ||
+      !card.querySelector(':scope > .uael-post__bg-wrap > .uael-post__inner-wrap > .uael-post__thumbnail > a[href]'))) return null;
     const links = card.matches('a') ? [card] : card.querySelectorAll(definition[1]);
     if (links.length > 1) return null;
     let a = links[0];
@@ -129,10 +175,10 @@
     if (card.parentElement?.matches('a') && (a !== card.parentElement || card.querySelector('a'))) return null;
     const p = normalizedPath(a.getAttribute('href'), a.baseURI);
     if (!p) return null;
-    // A mixed destination could be an editorial neighbor. Taxonomy/author and
-    // unrelated links also fail open; coverage is secondary to card identity.
+    // Keep every link as an observed source, including verified badges.
     const navigation = card.querySelectorAll('a[href]');
-    if (navigation.length > 16 || [...navigation].some(link => normalizedPath(link.getAttribute('href'), link.baseURI) !== p)) return null;
+    if (navigation.length > 16 || [...navigation].some(link =>
+      normalizedPath(link.getAttribute('href'), link.baseURI) !== p && !metadataLink(card, link, p, colliFront))) return null;
     const elements = [card];
     const sources = [...new Set([a, ...navigation])];
     return { path: p, elements, sources };
@@ -246,7 +292,9 @@
         const before = new Set((r.oldValue || '').split(/\s+/));
         const after = new Set((r.target.getAttribute('class') || '').split(/\s+/));
         const scopeChanged = r.attributeName === 'class' && [...scopeClasses].some(c => before.has(c) !== after.has(c));
-        const idScopeChanged = host === 'quiantella.it' && r.attributeName === 'id' && (r.oldValue === 'jp-relatedposts' || r.target.id === 'jp-relatedposts');
+        const idScopeChanged = r.attributeName === 'id' && (
+          host === 'quiantella.it' && ['jp-relatedposts', 'genesis-content'].some(id => r.oldValue === id || r.target.id === id) ||
+          host === 'daicollifiorentini.it' && (r.oldValue === 'post-862' || r.target.id === 'post-862'));
         queue(r.target, !(scopeChanged || idScopeChanged));
         const owner = owners.get(r.target);
         if (owner) queue(owner, true);
@@ -263,7 +311,7 @@
         }
       }
     });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href', 'class', 'id'] });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href', 'class', 'id', 'rel'] });
     if (document.head) observer.observe(document.head, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
   }
 
