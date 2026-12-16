@@ -237,6 +237,15 @@ labels or processing errors. Check the paths and reasons in the log. A warning
 does not establish that a story is sponsored. Ordinary unlabeled WordPress
 stories, older records and routine Firenze reviews do not trigger this warning.
 
+WordPress articles held for active content or lack of a supported label can
+still contain disclosure wording. A bounded text check in the worker looks
+for the relevant publisher's phrases across formatting tags. It ignores
+attributes, scripts, styles and templates. A match adds `disclosureHint: true`
+to the review entry and counts it in **Check** even if the publisher changed
+its layout. A mention in ordinary prose can also prompt review. This flag
+cannot add a URL or relax any classification check. Exhausting the scan budget
+produces `disclosure-hint-limit` and also prompts review.
+
 Disclosure holds now report the evidence condition instead of calling every
 recent non-blocked article `ambiguous-disclosure`:
 
@@ -251,8 +260,8 @@ recent non-blocked article `ambiguous-disclosure`:
 Diagnostics identify one encountered blocker. A later independently
 valid label still qualifies under the same rules. Missing/unsupported bodies and
 sites report `unreadable-content`/`unsupported-disclosure-site`; parse exceptions
-continue to report `unreadable-content`. Reports still contain only path and reason,
-not copied bodies or a permanent editorial allowlist. See the
+continue to report `unreadable-content`. Review entries contain a path, reason
+and optional boolean. Article bodies stay out of the report. See the
 [October 8 queue review](reviews/2026-10-08-disclosures.md) for all 77 candidates
 and the separate recommendations based on publisher disclosures.
 

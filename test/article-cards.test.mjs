@@ -90,8 +90,37 @@ test('discovery logs explain held evidence without publishing it', async t => {
   assert.equal(report.colli.added, 0);
   assert.deepEqual(report.colli.review.map(r => r.reason), ['no-supported-disclosure', 'unsupported-disclosure-context', 'unsafe-disclosure-tail', 'document-active-content']);
   assert.deepEqual(logged, report);
-  for (const row of report.colli.review) assert.deepEqual(Object.keys(row).sort(), ['path', 'reason']);
+  for (const row of report.colli.review.slice(0, 3)) assert.deepEqual(Object.keys(row).sort(), ['path', 'reason']);
+  assert.deepEqual(report.colli.review[3], { path: '/invented-held-3/', reason: 'document-active-content', disclosureHint: true });
   for (const [i, name] of names.entries()) assert.deepEqual(await readFile(path.join(root, name)), before[i], name);
+});
+test('held WordPress wording can prompt review without becoming blocking evidence', async t => {
+  const worker = new DisclosureClassifier(); t.after(() => worker.close());
+  const metrics = {};
+  for (const [site, html, hint] of [
+    ['colli', '<style>/* changed theme */</style><h5>Title <i>Contenuto</i><i>&nbsp;Adv.</i></h5>', true],
+    ['colli', '<h5>Title <span>Articolo ADV</span></h5>', true],
+    ['colli', '<p>Writing about #adv.</p><iframe></iframe>', true],
+    ['quiantella', '<h2>Informazione <b>promozionale</b></h2>', true],
+    ['quiantella', '<img onerror="hide()"><p>Informazione promozionale</p>', true],
+    ['colli', '<p>Ordinary article.</p><script>Articolo ADV</script><style>#adv{}</style>', false],
+    ['colli', '<img alt="Contenuto Adv."><!-- Articolo ADV --><template>#adv</template>', false],
+    ['colli', '<p>Articolo adventure, #advice and #adv2.</p>', false],
+    ['colli', '<h2>Informazione promozionale</h2>', false],
+    ['quiantella', '<p>Contenuto Adv.</p>', false],
+  ]) {
+    assert.equal(classify(site, html, { metrics }), 'review');
+    const result = await worker.classify(site, html);
+    assert.equal(result.decision, 'review');
+    assert.equal(!!metrics.disclosureHint, hint, html);
+    assert.equal(!!result.metrics.disclosureHint, hint, html);
+  }
+  assert.equal(classify('colli', '<style></style><p>#adv</p>', { metrics, maxNodes: 2 }), 'review');
+  assert.equal(metrics.disclosureHint, undefined);
+  assert.equal(metrics.limited, 'disclosure-hint-limit');
+  assert.equal(classify('colli', '<p>Articolo ADV</p>', { metrics }), 'block');
+  assert.equal(metrics.disclosureHint, undefined);
+  assert.equal(metrics.limited, undefined);
 });
 test('gallery markup and linked attribution still hold a right-aligned disclosure for review', () => {
   // Reproduce the observed structures using invented text/URLs, not live bodies.
@@ -512,7 +541,7 @@ function feedItem(slug, date = recent, html = '<p>Articolo ADV</p>') {
 }
 const oldItem = feedItem('invented-older', earlier, '<p>Old article</p>');
 const wpHTML = () => new Response('<title>One moment, please...</title>', { headers: { 'content-type': 'text/html; charset=UTF-8' } });
-function fallbackScan(root, pages, wp = wpHTML) {
+function fallbackScan(root, pages, wp = wpHTML, now = colliNow) {
   const calls = []; const waits = [];
   const get = httpClient({ wait: async ms => waits.push(ms), fetcher: async (url, options) => {
     if (!url.startsWith(colliRoot + '/')) return new Response('', { status: 403 });
@@ -524,7 +553,7 @@ function fallbackScan(root, pages, wp = wpHTML) {
     const page = Number(new URL(url).searchParams.get('paged') || 1);
     return new Response(pages[page - 1], { headers: { 'content-type': 'application/rss+xml' } });
   } });
-  return discover(root, { get, now: colliNow, log: () => {} }).then(({ colli }) => ({ colli, calls, waits }));
+  return discover(root, { get, now, log: () => {} }).then(({ colli }) => ({ colli, calls, waits }));
 }
 test('the public Colli feed recovers new posts after HTML, with exact tracking and self-link checks', async t => {
   const root = await fixture(t);
@@ -574,6 +603,23 @@ test('no Colli RSS fallback on denied requests, malformed JSON or a failed non-H
     assert.ok(!calls.some(url => url.includes('/feed/')));
   }
   assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli'));
+});
+test('a refused update preserves all paths and the next ordinary overlap catches a disclosure once', async t => {
+  const root = await fixture(t);
+  const before = await readFile(path.join(root, 'fucksponsors.txt'));
+  const refused = await fallbackScan(root, [], () => new Response('', { status: 403 }));
+  assert.equal(refused.calls.length, 1); assert.deepEqual(refused.waits, []);
+  assert.deepEqual(refused.colli, { status: 'failed', reason: 'HTTP 403' });
+  assert.deepEqual(await readFile(path.join(root, 'fucksponsors.txt')), before);
+  const missed = { ...record('colli', '/invented-missed/'), date_gmt: '2026-10-12T10:00:00', modified_gmt: '2026-10-12T10:01:00' };
+  const available = () => new Response(JSON.stringify([missed]), { headers: { 'x-wp-totalpages': '1' } });
+  const tomorrow = await fallbackScan(root, [], available, colliNow + 86400000);
+  assert.equal(tomorrow.colli.status, 'complete'); assert.equal(tomorrow.colli.added, 1);
+  const recovered = await readFile(path.join(root, 'fucksponsors.txt'));
+  assert.equal((await fallbackScan(root, [], available, colliNow + 2 * 86400000)).colli.added, 0);
+  assert.deepEqual(await readFile(path.join(root, 'fucksponsors.txt')), recovered);
+  assert.deepEqual((await load(root)).sites.colli.additions, expectedAdditions('colli', '/invented-missed/'));
+  await check(root);
 });
 test('Colli cannot spend the three Firenze requests or mix an incomplete REST page with RSS', async t => {
   const root = await fixture(t); let count = 0; let feeds = 0;
